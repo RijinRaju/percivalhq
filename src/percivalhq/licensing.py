@@ -26,9 +26,9 @@ import httpx
 
 # Public identifiers from the Polar dashboard (safe to ship). Overridable for testing against
 # Polar's sandbox with PERCIVAL_POLAR_API=https://sandbox-api.polar.sh and PERCIVAL_POLAR_ORG=<id>.
-POLAR_ORGANIZATION_ID = ""
-POLAR_LAUNCH_BENEFIT_ID = ""  # optional: if empty, a key with an expiry date counts as a Launch Pass
-POLAR_PRO_BENEFIT_ID = ""
+POLAR_ORGANIZATION_ID = "1ba47509-bd46-4f5e-8c32-300a47b3e7c2"
+POLAR_LAUNCH_BENEFIT_ID = "b5563e29-4504-4560-b630-0c78aeb12a62"  # if empty, a key with an expiry date counts as Launch
+POLAR_PRO_BENEFIT_ID = "4bea0f6b-9332-4c8a-b97a-ba855140df8c"
 FREE_ATTACK_SCANS_PER_MONTH = 3
 REVALIDATE_AFTER = 24 * 3600
 OFFLINE_GRACE = 7 * 24 * 3600
