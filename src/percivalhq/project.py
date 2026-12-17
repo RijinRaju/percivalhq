@@ -1,0 +1,251 @@
+"""Project layout: file walking, stack detection, API route discovery and percival.toml."""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+SKIP_DIRS = {
+    "node_modules", ".git", ".venv", "venv", "env", "__pycache__", ".percival", ".turbo",
+    ".vercel", ".cache", "coverage", ".pytest_cache", ".mypy_cache", ".svelte-kit",
+}
+# Built client output: anything here is shipped to every visitor's browser.
+CLIENT_BUILD_DIRS = [".next/static", "dist", "build", "out", "public"]
+SOURCE_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".vue", ".svelte", ".json", ".html"}
+ENV_PREFIX = "." + "env"  # dotenv files: .env, .env.local, .env.production ...
+MAX_FILE_BYTES = 3_000_000
+
+
+def is_env_file(path: Path) -> bool:
+    return path.name == ENV_PREFIX or path.name.startswith(ENV_PREFIX + ".")
+
+
+def iter_files(root: Path, include_build: bool = True):
+    """Yield project files worth scanning, skipping dependencies and VCS data."""
+    for path in root.rglob("*"):
+        rel = path.relative_to(root)
+        parts = rel.parts
+        if any(p in SKIP_DIRS for p in parts):
+            continue
+        if parts and parts[0] == ".next":
+            if not include_build or not rel.as_posix().startswith(".next/static"):
+                continue  # server bundles and caches are not shipped to the browser
+        if not path.is_file():
+            continue
+        if path.suffix not in SOURCE_EXTS and not is_env_file(path):
+            continue
+        try:
+            if path.stat().st_size > MAX_FILE_BYTES:
+                continue
+        except OSError:
+            continue
+        yield path
+
+
+def is_client_file(root: Path, path: Path) -> bool:
+    """True if the file ends up in the browser (build output or a client component)."""
+    rel = path.relative_to(root).as_posix()
+    if any(rel == d or rel.startswith(d + "/") for d in CLIENT_BUILD_DIRS):
+        return True
+    if path.suffix in {".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}:
+        try:
+            head = path.read_text(errors="ignore")[:200]
+        except OSError:
+            return False
+        if re.match(r"\s*['\"]use client['\"]", head):
+            return True
+        if path.suffix in {".vue", ".svelte"}:
+            return True
+    return False
+
+
+@dataclass
+class Stack:
+    kind: str  # node | python | unknown
+    framework: str = ""
+    start_cmd: str = ""
+    install_cmd: str = ""
+    port: int = 3000
+
+
+def detect_stack(root: Path) -> Stack:
+    pkg = root / "package.json"
+    if pkg.exists():
+        try:
+            data = json.loads(pkg.read_text())
+        except json.JSONDecodeError:
+            data = {}
+        deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
+        scripts = data.get("scripts", {})
+        framework = next((f for f in ("next", "vite", "express", "fastify", "hono", "react-scripts") if f in deps), "")
+        port = {"vite": 5173}.get(framework, 3000)
+        if (root / "pnpm-lock.yaml").exists():
+            install, runner = "corepack enable && pnpm install --frozen-lockfile", "pnpm"
+        elif (root / "yarn.lock").exists():
+            install, runner = "corepack enable && yarn install --frozen-lockfile", "yarn"
+        elif (root / "package-lock.json").exists():
+            install, runner = "npm ci", "npm run"
+        else:
+            install, runner = "npm install", "npm run"
+        if "dev" in scripts:
+            start = f"{runner} dev"
+        elif "start" in scripts:
+            start = f"{runner} start"
+        else:
+            start = "node index.js"
+        if framework == "vite":
+            start += " -- --host 0.0.0.0"
+        elif framework == "next":
+            start += " -- -H 0.0.0.0"
+        return Stack("node", framework, start, install, port)
+
+    reqs = root / "requirements.txt"
+    pyproject = root / "pyproject.toml"
+    if reqs.exists() or pyproject.exists():
+        text = (reqs.read_text() if reqs.exists() else "") + (pyproject.read_text() if pyproject.exists() else "")
+        lowered = text.lower()
+        framework = "fastapi" if "fastapi" in lowered else ("flask" if "flask" in lowered else "")
+        install = "pip install -r requirements.txt" if reqs.exists() else "pip install ."
+        module = _guess_app_module(root)
+        if framework == "fastapi":
+            start = f"uvicorn {module}:app --host 0.0.0.0 --port 8000"
+        elif framework == "flask":
+            start = f"flask --app {module} run --host 0.0.0.0 --port 8000"
+        else:
+            start = "python main.py"
+        return Stack("python", framework, start, install, 8000)
+    return Stack("unknown")
+
+
+def _guess_app_module(root: Path) -> str:
+    for candidate in ("main.py", "app.py", "app/main.py", "src/main.py", "api/main.py"):
+        if (root / candidate).exists():
+            return candidate[:-3].replace("/", ".")
+    return "main"
+
+
+# --- route discovery -------------------------------------------------------
+
+_EXPRESS_RE = re.compile(r"\b(?:app|router|server|api)\.(get|post|put|patch|delete)\(\s*['\"`](/[^'\"`]*)")
+_FASTAPI_RE = re.compile(r"@\w+\.(get|post|put|patch|delete|api_route)\(\s*['\"](/[^'\"]*)")
+
+
+def discover_routes(root: Path) -> list[str]:
+    """Best-effort list of GET-able API paths, with dynamic segments kept as {param}."""
+    routes: set[str] = set()
+    for base in ("app", "src/app"):
+        app_dir = root / base
+        if app_dir.is_dir():
+            for f in app_dir.rglob("route.*"):
+                if any(p in SKIP_DIRS for p in f.parts):
+                    continue
+                routes.add(_next_path(f.parent.relative_to(app_dir).as_posix()))
+    for base in ("pages/api", "src/pages/api"):
+        api_dir = root / base
+        if api_dir.is_dir():
+            for f in api_dir.rglob("*.[jt]s*"):
+                rel = f.relative_to(api_dir).with_suffix("").as_posix()
+                rel = re.sub(r"(^|/)index$", "", rel)
+                routes.add(_next_path(f"api/{rel}".rstrip("/")))
+    for f in iter_files(root, include_build=False):
+        if f.suffix not in {".js", ".ts", ".mjs", ".cjs", ".py"}:
+            continue
+        rel = f.relative_to(root).as_posix()
+        if any(rel.startswith(d + "/") for d in CLIENT_BUILD_DIRS):
+            continue
+        text = f.read_text(errors="ignore")
+        pattern = _FASTAPI_RE if f.suffix == ".py" else _EXPRESS_RE
+        for method, path in pattern.findall(text):
+            if method in ("get", "api_route"):
+                routes.add(re.sub(r":(\w+)", r"{\1}", path))
+    return sorted(r for r in routes if r)
+
+
+def _next_path(rel: str) -> str:
+    segments = []
+    for seg in rel.split("/"):
+        if not seg or (seg.startswith("(") and seg.endswith(")")):
+            continue  # route groups do not appear in the URL
+        seg = re.sub(r"^\[\[?\.\.\.(\w+)\]?\]$", r"{\1}", seg)
+        seg = re.sub(r"^\[(\w+)\]$", r"{\1}", seg)
+        segments.append(seg)
+    return "/" + "/".join(segments)
+
+
+# --- percival.toml ---------------------------------------------------------
+
+@dataclass
+class TestUser:
+    name: str
+    headers: dict[str, str] = field(default_factory=dict)
+    owns: list[str] = field(default_factory=list)  # URLs of objects only this user should see
+
+
+@dataclass
+class Config:
+    start: str = ""
+    install: str = ""
+    port: int = 0
+    url: str = ""
+    image: str = ""
+    boot_timeout: int = 240
+    users: list[TestUser] = field(default_factory=list)
+    extra_routes: list[str] = field(default_factory=list)
+
+
+def load_config(root: Path) -> Config:
+    path = root / "percival.toml"
+    if not path.exists():
+        return Config()
+    data = tomllib.loads(path.read_text())
+    app = data.get("app", {})
+    users = []
+    for u in data.get("users", []):
+        headers = dict(u.get("headers", {}))
+        if u.get("cookie"):
+            headers["Cookie"] = u["cookie"]
+        if u.get("bearer"):
+            headers["Authorization"] = f"Bearer {u['bearer']}"
+        users.append(TestUser(name=u["name"], headers=headers, owns=list(u.get("owns", []))))
+    return Config(
+        start=app.get("start", ""),
+        install=app.get("install", ""),
+        port=int(app.get("port", 0)),
+        url=app.get("url", ""),
+        image=app.get("image", ""),
+        boot_timeout=int(app.get("boot_timeout", 240)),
+        users=users,
+        extra_routes=list(data.get("routes", {}).get("extra", [])),
+    )
+
+
+CONFIG_TEMPLATE = """\
+# percival.toml: optional settings for `uvx percivalhq scan`.
+# Never put real production credentials here. Use test accounts on a local or staging database.
+
+[app]
+# Leave these out and Percival guesses from package.json / requirements.txt.
+# start = "npm run dev -- -H 0.0.0.0"
+# install = "npm ci"
+# port = 3000
+# Point at an app you already run yourself instead of booting the sandbox:
+# url = "http://127.0.0.1:3000"
+
+# Two test users unlock the cross-user (IDOR) check: Percival requests each
+# user's objects with the other user's session and reports any that leak.
+# [[users]]
+# name = "alice"
+# cookie = "sb-access-token=..."        # or: bearer = "eyJ..."
+# owns = ["/api/notes/1", "/api/invoices/10"]
+#
+# [[users]]
+# name = "bob"
+# cookie = "sb-access-token=..."
+# owns = ["/api/notes/2"]
+
+# [routes]
+# extra = ["/api/admin/users"]
+"""

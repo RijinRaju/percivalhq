@@ -1,0 +1,127 @@
+"""Runs the checks and records the result. Shared by the CLI and the MCP server."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from percivalhq import __version__
+from percivalhq.checks.leaked_keys import scan_leaked_keys
+from percivalhq.checks.packages import scan_packages
+from percivalhq.checks.probes import Prober
+from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
+from percivalhq.project import discover_routes, load_config
+from percivalhq.sandbox import SandboxError, boot, docker_available
+
+STATIC_CHECKS = {"secrets", "packages"}
+LIVE_CHECKS = {"idor", "exposure", "errors", "canary"}
+
+
+@dataclass
+class ScanResult:
+    findings: list[Finding]
+    notes: list[str] = field(default_factory=list)
+    live: str = "skipped"  # skipped | sandbox | url | failed
+
+    def summary(self) -> dict:
+        counts: dict[str, int] = {}
+        for f in self.findings:
+            counts[f.severity] = counts.get(f.severity, 0) + 1
+        return {"total": len(self.findings), "by_severity": counts, "live": self.live, "notes": self.notes}
+
+
+def run_scan(
+    path: Path,
+    url: str | None = None,
+    live: bool = True,
+    offline: bool = False,
+    checks: set[str] | None = None,
+    log=lambda *_: None,
+    save: bool = True,
+) -> ScanResult:
+    root = path.resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"{root} is not a folder")
+    config = load_config(root)
+    wanted = checks or (STATIC_CHECKS | LIVE_CHECKS)
+    findings: list[Finding] = []
+    notes: list[str] = []
+
+    if "secrets" in wanted:
+        log("checking for leaked keys")
+        findings += scan_leaked_keys(root)
+    if "packages" in wanted:
+        if offline:
+            notes.append("Package check skipped (--offline).")
+        else:
+            log("checking dependencies against npm and PyPI")
+            findings += scan_packages(root)
+
+    mode = "skipped"
+    if live and wanted & LIVE_CHECKS:
+        target = url or config.url
+        routes = discover_routes(root)
+        if target:
+            log(f"probing {target} ({len(routes)} routes found)")
+            findings += Prober(target, config).run(routes)
+            mode = "url"
+            notes.append("Probed an app you started yourself, so the canary-secret check did not run.")
+        elif docker_available():
+            log("starting the sandbox")
+            try:
+                with boot(root, config, log=log) as sandbox:
+                    log(f"probing {sandbox.url} ({len(routes)} routes found)")
+                    findings += Prober(sandbox.url, config, canaries=sandbox.canaries).run(routes)
+                mode = "sandbox"
+            except SandboxError as exc:
+                mode = "failed"
+                notes.append(f"Live checks did not run: {exc}")
+        else:
+            notes.append("Docker is not running, so only the static checks ran. Start Docker, or pass --url.")
+        if mode in ("sandbox", "url") and not [u for u in config.users if u.owns]:
+            notes.append("Add two test users to percival.toml (`uvx percivalhq init`) to run the cross-user IDOR check.")
+
+    findings = [f for f in findings if f.check in wanted]
+    findings = sort_findings(list({f.id: f for f in findings}.values()))
+    if save:
+        save_scan(root, findings, {"version": __version__, "live": mode, "url": url or config.url})
+    return ScanResult(findings, notes, mode)
+
+
+def run_retest(path: Path, finding_id: str | None = None, url: str | None = None, log=lambda *_: None) -> dict:
+    """Re-run only the checks behind the last scan's findings and report which are fixed."""
+    root = path.resolve()
+    previous = load_scan(root)
+    if previous is None:
+        raise RuntimeError("No previous scan found. Run a scan first.")
+    old: list[Finding] = previous["findings"]
+    if finding_id:
+        old = [f for f in old if f.id == finding_id]
+        if not old:
+            raise KeyError(f"No finding {finding_id} in the last scan.")
+    checks = {f.check for f in old}
+    needs_live = bool(checks & LIVE_CHECKS)
+    result = run_scan(
+        root,
+        url=url or previous["meta"].get("url") or None,
+        live=needs_live,
+        checks=checks or None,
+        log=log,
+        save=False,
+    )
+    kept = [f for f in previous["findings"] if f.check not in checks]
+    if needs_live and result.live in ("skipped", "failed"):
+        kept += [f for f in previous["findings"] if f.check in checks & LIVE_CHECKS]
+    save_scan(root, sort_findings(kept + result.findings), previous["meta"])
+    still = {f.id for f in result.findings}
+    if needs_live and result.live in ("skipped", "failed"):
+        unverified = [f.id for f in old if f.check in LIVE_CHECKS]
+    else:
+        unverified = []
+    return {
+        "fixed": [f.id for f in old if f.id not in still and f.id not in unverified],
+        "still_open": [f.to_dict() for f in result.findings if f.id in {o.id for o in old}],
+        "new": [f.to_dict() for f in result.findings if f.id not in {o.id for o in old}],
+        "not_verified": unverified,
+        "notes": result.notes,
+    }

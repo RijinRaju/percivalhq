@@ -1,0 +1,69 @@
+"""stdio MCP server: lets the user's own coding agent scan, read findings, fix, and retest.
+
+Percival never calls an LLM. The agent that is already editing the code does the fixing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+
+from percivalhq.findings import load_scan
+from percivalhq.scanner import run_retest, run_scan
+
+INSTRUCTIONS = """\
+Percival finds security holes in the app in the current project and verifies fixes.
+Workflow: call `scan`, fix each finding in the code (most severe first) using its `fix` and `proof`
+fields, then call `retest` to confirm. Never paste real secrets into the conversation. When a finding
+says a key was exposed, tell the user to rotate that key; code changes alone do not make it safe."""
+
+server = MCPServer(name="percival", instructions=INSTRUCTIONS)
+
+
+def _root(path: str | None) -> Path:
+    return Path(path or os.environ.get("PERCIVAL_PROJECT") or os.getcwd()).resolve()
+
+
+@server.tool()
+async def scan(path: str | None = None, url: str | None = None, static_only: bool = False) -> dict:
+    """Scan the project for leaked keys, fake or typosquatted packages, and (in a Docker sandbox with fake
+    secrets) cross-user data leaks, unauthenticated endpoints, stack traces and secrets in responses.
+
+    Args:
+        path: project folder; defaults to the current working directory.
+        url: an already running local app to probe instead of booting the sandbox.
+        static_only: skip the sandbox and live probes (fast, no Docker needed).
+    """
+    result = await asyncio.to_thread(run_scan, _root(path), url, not static_only)
+    return {"summary": result.summary(), "findings": [f.to_dict() for f in result.findings]}
+
+
+@server.tool()
+async def list_findings(path: str | None = None) -> dict:
+    """Return the findings from the last scan without scanning again."""
+    record = load_scan(_root(path))
+    if record is None:
+        return {"findings": [], "note": "No scan yet. Call scan first."}
+    return {"scanned_at": record["scanned_at"], "findings": [f.to_dict() for f in record["findings"]]}
+
+
+@server.tool()
+async def retest(finding_id: str | None = None, path: str | None = None, url: str | None = None) -> dict:
+    """Re-run the checks behind the last scan's findings (or one finding) and report fixed, still open and new.
+
+    Args:
+        finding_id: e.g. PRC-1a2b3c4d; omit to retest everything from the last scan.
+        path: project folder; defaults to the current working directory.
+        url: an already running local app to probe instead of booting the sandbox.
+    """
+    try:
+        return await asyncio.to_thread(run_retest, _root(path), finding_id, url)
+    except (RuntimeError, KeyError) as exc:
+        return {"error": str(exc)}
+
+
+def serve() -> None:
+    server.run()

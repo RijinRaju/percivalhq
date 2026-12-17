@@ -1,0 +1,97 @@
+# Percival
+
+Find and fix security holes in your AI-built app before you deploy.
+
+```bash
+uvx percivalhq scan
+```
+
+Percival runs on your machine. Your code and your keys never leave it, and it never calls an AI model.
+When it finds a problem, it gives you proof and a fix, and your own coding agent (Claude Code, Cursor,
+Windsurf and others) makes the change over MCP.
+
+## What it checks
+
+| Check | What it catches | Needs |
+| --- | --- | --- |
+| Leaked keys | Stripe, OpenAI, Anthropic, AWS, GitHub and Supabase `service_role` keys in client code or build output, secrets in `NEXT_PUBLIC_` / `VITE_` vars, env files committed to git | nothing |
+| Fake packages | dependencies that don't exist on npm or PyPI (AI-invented names), typosquats of popular packages, brand-new unknown packages | internet (package names only) |
+| Cross-user leaks (IDOR) | user A can read user B's data, or anyone can with no login | Docker or `--url`, two test users |
+| Open endpoints | API routes that return data with no login | Docker or `--url` |
+| Error leaks | stack traces and database errors sent to the browser | Docker or `--url` |
+| Secret echo | the server returns one of your secrets in a response | Docker |
+
+### How the sandbox works
+
+`scan` copies your app into a fresh Docker container. Every value from your env files is replaced with a
+fake canary value (`prcv_…`) so real keys never enter the sandbox, and the port is published on
+`127.0.0.1` only. Percival then sends read-only GET requests and watches for canaries in responses. The
+container and the copy are deleted at the end.
+
+Without Docker, the static checks still run. You can also probe an app you started yourself:
+
+```bash
+uvx percivalhq scan --url http://127.0.0.1:3000
+```
+
+## Fix it with your coding agent
+
+Add the MCP server, for example in Claude Code:
+
+```bash
+claude mcp add percival -- uvx percivalhq mcp
+```
+
+or in Cursor (`.cursor/mcp.json`):
+
+```json
+{ "mcpServers": { "percival": { "command": "uvx", "args": ["percivalhq", "mcp"] } } }
+```
+
+Then ask: *"Run a Percival scan and fix what it finds."* The agent gets three tools: `scan`,
+`list_findings` and `retest`. It fixes each finding and calls `retest` to prove the fix worked.
+
+## Cross-user (IDOR) check
+
+Run `uvx percivalhq init` and fill in two **test** users in `percival.toml`, with the URLs of objects
+each one owns:
+
+```toml
+[[users]]
+name = "alice"
+cookie = "sb-access-token=..."   # or: bearer = "eyJ..."
+owns = ["/api/notes/1"]
+
+[[users]]
+name = "bob"
+cookie = "sb-access-token=..."
+owns = ["/api/notes/2"]
+```
+
+Percival requests each object as the other user and with no login, and reports any that leak.
+Use test accounts on a local or staging database, never production ones.
+
+## Before you deploy
+
+`scan` exits with code 1 when it finds anything rated high or critical (change with `--fail-on`), so it
+can gate a deploy script or CI job:
+
+```bash
+uvx percivalhq scan --static-only --fail-on high
+```
+
+## Commands
+
+```
+percivalhq scan [PATH] [--url URL] [--static-only] [--offline] [--json] [--fail-on LEVEL]
+percivalhq retest [FINDING_ID] [--path PATH] [--url URL] [--json]
+percivalhq init [PATH]
+percivalhq mcp
+```
+
+Results are saved in `.percival/last-scan.json` (git-ignored automatically).
+
+## What it sends over the network
+
+Only the names of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and `pypi.org`. Use
+`--offline` to skip that. There is no telemetry.
