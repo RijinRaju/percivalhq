@@ -9,6 +9,7 @@ from percivalhq import __version__
 from percivalhq.checks.leaked_keys import scan_leaked_keys
 from percivalhq.checks.packages import scan_packages
 from percivalhq.checks.probes import Prober
+from percivalhq import licensing
 from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
 from percivalhq.project import discover_routes, load_config
 from percivalhq.sandbox import SandboxError, boot, docker_available
@@ -21,7 +22,7 @@ LIVE_CHECKS = {"idor", "exposure", "errors", "canary"}
 class ScanResult:
     findings: list[Finding]
     notes: list[str] = field(default_factory=list)
-    live: str = "skipped"  # skipped | sandbox | url | failed
+    live: str = "skipped"  # skipped | sandbox | url | failed | limit
 
     def summary(self) -> dict:
         counts: dict[str, int] = {}
@@ -38,6 +39,7 @@ def run_scan(
     checks: set[str] | None = None,
     log=lambda *_: None,
     save: bool = True,
+    metered: bool = True,
 ) -> ScanResult:
     root = path.resolve()
     if not root.is_dir():
@@ -58,6 +60,13 @@ def run_scan(
             findings += scan_packages(root)
 
     mode = "skipped"
+    if live and wanted & LIVE_CHECKS and metered:
+        allowed, _plan, message = licensing.check_attack_scan_allowed(root)
+        if message:
+            notes.append(message)
+        if not allowed:
+            live = False
+            mode = "limit"
     if live and wanted & LIVE_CHECKS:
         target = url or config.url
         routes = discover_routes(root)
@@ -80,6 +89,9 @@ def run_scan(
             notes.append("Docker is not running, so only the static checks ran. Start Docker, or pass --url.")
         if mode in ("sandbox", "url") and not [u for u in config.users if u.owns]:
             notes.append("Add two test users to percival.toml (`uvx percivalhq init`) to run the cross-user IDOR check.")
+
+    if metered and mode in ("sandbox", "url"):
+        licensing.record_attack_scan()
 
     findings = [f for f in findings if f.check in wanted]
     findings = sort_findings(list({f.id: f for f in findings}.values()))
@@ -108,6 +120,7 @@ def run_retest(path: Path, finding_id: str | None = None, url: str | None = None
         checks=checks or None,
         log=log,
         save=False,
+        metered=False,  # retests are free on every plan
     )
     kept = [f for f in previous["findings"] if f.check not in checks]
     if needs_live and result.live in ("skipped", "failed"):

@@ -80,12 +80,27 @@ can gate a deploy script or CI job:
 uvx percivalhq scan --static-only --fail-on high
 ```
 
+## Plans
+
+| Plan | Price | What you get |
+| --- | --- | --- |
+| Free | $0 | Unlimited static checks and retests, 3 attack scans a month. No account, no key. |
+| Launch Pass | $9 once | Unlimited attack scans on one project for 14 days. |
+| Pro | $12/mo or $99/yr | Unlimited attack scans on every project. |
+
+An attack scan is a `scan` that boots the sandbox or probes `--url`. Activate a paid plan with
+`uvx percivalhq activate <licence key>` and check where you stand with `uvx percivalhq plan`.
+Licences are checked offline with a signature. A Launch Pass is tied to a hash of your project's first
+commit, so your path and code are never sent. Pro refreshes its licence about once a week.
+
 ## Commands
 
 ```
 percivalhq scan [PATH] [--url URL] [--static-only] [--offline] [--json] [--fail-on LEVEL]
 percivalhq retest [FINDING_ID] [--path PATH] [--url URL] [--json]
 percivalhq init [PATH]
+percivalhq activate KEY [--path PATH]
+percivalhq plan [--path PATH]
 percivalhq mcp
 ```
 
@@ -94,4 +109,5 @@ Results are saved in `.percival/last-scan.json` (git-ignored automatically).
 ## What it sends over the network
 
 Only the names of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and `pypi.org`. Use
-`--offline` to skip that. There is no telemetry.
+`--offline` to skip that. Paid plans also talk to `api.percivalhq.dev` to activate a licence and,
+for Pro, to refresh it weekly; only the licence and a project hash are sent. There is no telemetry.
