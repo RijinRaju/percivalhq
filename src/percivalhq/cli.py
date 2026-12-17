@@ -107,7 +107,10 @@ def cmd_activate(args: argparse.Namespace) -> int:
     except licensing.LicenseError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    print(f"Activated {_plan_label(payload['plan'])}, valid until {_date(payload['exp'])}.")
+    if payload["expires_at"]:
+        print(f"Activated {_plan_label(payload['plan'])} for this project, valid until {_date(payload['expires_at'])}.")
+    else:
+        print(f"Activated {_plan_label(payload['plan'])}. It stays active while your subscription does.")
     return 0
 
 
@@ -117,7 +120,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
     plan = licensing.current_plan(Path(args.path).resolve())
     print(f"Plan: {_plan_label(plan.name)}")
     if plan.unlimited:
-        print(f"Unlimited attack scans until {_date(plan.expires_at)}.")
+        until = f" until {_date(plan.expires_at)}" if plan.expires_at else ""
+        print(f"Unlimited attack scans{until}.")
     else:
         left = max(0, licensing.FREE_ATTACK_SCANS_PER_MONTH - licensing.attack_scans_used())
         print(f"Attack scans left this month: {left} of {licensing.FREE_ATTACK_SCANS_PER_MONTH}. "
@@ -172,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("path", nargs="?", default=".")
     init.set_defaults(func=cmd_init)
 
-    act = sub.add_parser("activate", help="activate a Launch Pass or Pro licence key")
+    act = sub.add_parser("activate", help="activate a Launch Pass or Pro licence key from your Polar receipt")
     act.add_argument("key")
     act.add_argument("--path", default=".", help="project to lock a Launch Pass to (default: current folder)")
     act.set_defaults(func=cmd_activate)

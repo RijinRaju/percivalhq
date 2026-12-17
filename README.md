@@ -90,8 +90,9 @@ uvx percivalhq scan --static-only --fail-on high
 
 An attack scan is a `scan` that boots the sandbox or probes `--url`. Activate a paid plan with
 `uvx percivalhq activate <licence key>` and check where you stand with `uvx percivalhq plan`.
-Licences are checked offline with a signature. A Launch Pass is tied to a hash of your project's first
-commit, so your path and code are never sent. Pro refreshes its licence about once a week.
+Payments and licence keys are handled by [Polar](https://polar.sh). A Launch Pass is tied to a hash of
+your project's first commit, so your path and code are never sent. Percival re-checks the key at most once
+a day and keeps working offline for up to 7 days.
 
 ## Commands
 
@@ -109,5 +110,5 @@ Results are saved in `.percival/last-scan.json` (git-ignored automatically).
 ## What it sends over the network
 
 Only the names of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and `pypi.org`. Use
-`--offline` to skip that. Paid plans also talk to `api.percivalhq.dev` to activate a licence and,
-for Pro, to refresh it weekly; only the licence and a project hash are sent. There is no telemetry.
+`--offline` to skip that. Paid plans also check the licence key with `api.polar.sh`, sending only the
+key and a project hash. There is no telemetry.
