@@ -1,12 +1,14 @@
 """Throwaway Docker sandbox for the live probes.
 
-The app is copied into a fresh container (no bind mount of your folder), every env value is replaced
-with a canary (fake secret prefixed prcv_), the port is published on 127.0.0.1 only, and the container
+The app is copied into a fresh container (no bind mount of your folder), every env value that could be a
+secret is replaced with a canary (fake secret prefixed prcv_; plain flags, numbers and JSON lists are kept so
+the app can still parse its settings), the port is published on 127.0.0.1 only, and the container
 and copy are destroyed afterwards. Real keys never enter the sandbox.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import secrets as _random
 import shutil
@@ -21,11 +23,16 @@ from pathlib import Path
 
 import httpx
 
-from percivalhq.checks.leaked_keys import PUBLIC_OK_RE, PUBLIC_PREFIXES, SECRET_NAME_RE
+from percivalhq.checks.leaked_keys import JWT_RE, PATTERNS, PUBLIC_OK_RE, PUBLIC_PREFIXES, SECRET_NAME_RE
 from percivalhq.project import ENV_PREFIX, SKIP_DIRS, Config, detect_stack, is_env_file
 
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 COPY_IGNORE = SKIP_DIRS | {".next", "dist", "build", "out"}
+# Names that may hold a credential even when the value looks harmless; their values are always replaced.
+SECRET_HINT_RE = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH|CREDENTIAL|PRIVATE|SALT|SIGN|CERT|DSN|URL|URI|CONN")
+SECRET_SUFFIX_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASS|PASSWORD|PWD|PIN|CODE|OTP)$")
+BOOL_RE = re.compile(r"^(?:true|false|yes|no|on|off)$", re.IGNORECASE)
+SHORT_NUMBER_RE = re.compile(r"^-?\d{1,6}(?:\.\d+)?$")
 # Keep the shape of well-known keys so SDKs accept the format, but always as invalid test-mode values.
 SHAPE_PREFIXES = [
     ("sk_live_", "sk_test_"), ("sk_test_", "sk_test_"), ("rk_live_", "rk_test_"), ("pk_live_", "pk_test_"),
@@ -58,6 +65,31 @@ def canary_value(name: str, original: str) -> str:
     return token
 
 
+def is_plain_setting(name: str, value: str) -> bool:
+    """True for config values that cannot be a credential: flags, numbers and JSON lists such as CORS origins.
+
+    Replacing these with a canary breaks apps that parse them (pydantic-settings fails on `ALLOWED_ORIGINS=prcv_...`
+    for a list[str] field), so the sandbox keeps them. Anything whose name or value hints at a secret is still replaced.
+    """
+    upper = name.upper()
+    if BOOL_RE.match(value):
+        return True  # a flag carries no secret, whatever its name
+    if SHORT_NUMBER_RE.match(value):
+        # Durations, ports and counts (ACCESS_TOKEN_EXPIRE_MINUTES=60). A number named like a key or PIN is replaced.
+        return not SECRET_SUFFIX_RE.search(upper)
+    if SECRET_HINT_RE.search(upper):
+        return False
+    if any(p.search(value) for _, _, p, _ in PATTERNS) or JWT_RE.search(value):
+        return False
+    if value[:1] in "[{":
+        try:
+            json.loads(value)
+        except ValueError:
+            return False
+        return "@" not in value  # no user:pass@host inside
+    return False
+
+
 def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     """Return (env for the sandbox, canaries planted). Public non-secret values are kept as is."""
     env: dict[str, str] = {}
@@ -65,7 +97,7 @@ def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     for path in sorted(root.iterdir()):
         if not path.is_file() or not is_env_file(path) or path.name.endswith((".example", ".sample", ".template")):
             continue
-        for line in path.read_text(errors="ignore").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
             m = ENV_LINE_RE.match(line)
             if not m:
                 continue
@@ -75,6 +107,9 @@ def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
             looks_secret = SECRET_NAME_RE.search(bare) and not PUBLIC_OK_RE.search(bare)
             if prefix and not looks_secret and not value.startswith(("sk_", "rk_", "sk-")):
                 env[name] = value  # already public in the browser bundle, keeps the client working
+                continue
+            if not looks_secret and is_plain_setting(name, value):
+                env[name] = value  # a flag, number or list the app must be able to parse
                 continue
             if name in canaries:
                 continue
@@ -136,9 +171,9 @@ def boot(root: Path, config: Config, log=print):
         env_text = "".join(f"{k}={v}\n" for k, v in env.items())
         for path in root.iterdir():
             if path.is_file() and is_env_file(path) and not path.name.endswith((".example", ".sample", ".template")):
-                (app_copy / path.name).write_text(env_text)
+                (app_copy / path.name).write_text(env_text, encoding="utf-8")
         env_file = workdir / "sandbox.env"
-        env_file.write_text(env_text + f"PORT={port}\nHOST=0.0.0.0\nHOSTNAME=0.0.0.0\n")
+        env_file.write_text(env_text + f"PORT={port}\nHOST=0.0.0.0\nHOSTNAME=0.0.0.0\n", encoding="utf-8")
 
         log(f"  booting {stack.framework or stack.kind} app in {image} (container {name})")
         _docker(

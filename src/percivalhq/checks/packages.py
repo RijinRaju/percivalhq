@@ -61,7 +61,7 @@ def read_dependencies(root: Path) -> list[Dep]:
     pkg = root / "package.json"
     if pkg.exists():
         try:
-            data = json.loads(pkg.read_text())
+            data = json.loads(pkg.read_text(encoding="utf-8-sig"))
         except json.JSONDecodeError:
             data = {}
         for section in ("dependencies", "devDependencies", "optionalDependencies"):
@@ -70,7 +70,7 @@ def read_dependencies(root: Path) -> list[Dep]:
                     continue
                 deps.append(Dep("npm", name, "package.json"))
     for req in sorted(root.glob("requirements*.txt")):
-        for line in req.read_text(errors="ignore").splitlines():
+        for line in req.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.split("#", 1)[0].strip()
             if not line or line.startswith(("-", "git+", "http")) or "://" in line:
                 continue
@@ -80,7 +80,7 @@ def read_dependencies(root: Path) -> list[Dep]:
     pyproject = root / "pyproject.toml"
     if pyproject.exists():
         try:
-            data = tomllib.loads(pyproject.read_text())
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError:
             data = {}
         for spec in data.get("project", {}).get("dependencies", []):

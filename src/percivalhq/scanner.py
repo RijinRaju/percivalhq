@@ -11,7 +11,7 @@ from percivalhq.checks.packages import scan_packages
 from percivalhq.checks.probes import Prober
 from percivalhq import licensing
 from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
-from percivalhq.project import discover_routes, load_config
+from percivalhq.project import discover_routes, load_config, nested_apps
 from percivalhq.sandbox import SandboxError, boot, docker_available
 
 STATIC_CHECKS = {"secrets", "packages"}
@@ -48,6 +48,13 @@ def run_scan(
     wanted = checks or (STATIC_CHECKS | LIVE_CHECKS)
     findings: list[Finding] = []
     notes: list[str] = []
+    apps = nested_apps(root)
+    if apps:
+        notes.append(
+            "No package.json, requirements.txt or pyproject.toml at the top of this folder, so the package check and "
+            f"the sandbox had nothing to work with. Apps found in: {', '.join(apps)}. Scan each one, e.g. "
+            f"`uvx percivalhq scan {apps[0]}`."
+        )
 
     if "secrets" in wanted:
         log("checking for leaked keys")

@@ -60,10 +60,10 @@ def state_dir(project: Path) -> Path:
 def save_scan(project: Path, findings: list[Finding], meta: dict) -> Path:
     directory = state_dir(project)
     directory.mkdir(exist_ok=True)
-    (directory / ".gitignore").write_text("*\n")
+    (directory / ".gitignore").write_text("*\n", encoding="utf-8")
     path = directory / "last-scan.json"
     record = {"scanned_at": int(time.time()), "meta": meta, "findings": [f.to_dict() for f in findings]}
-    path.write_text(json.dumps(record, indent=2))
+    path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return path
 
 
@@ -71,6 +71,6 @@ def load_scan(project: Path) -> dict | None:
     path = state_dir(project) / "last-scan.json"
     if not path.exists():
         return None
-    record = json.loads(path.read_text())
+    record = json.loads(path.read_text(encoding="utf-8"))
     record["findings"] = [Finding.from_dict(f) for f in record["findings"]]
     return record

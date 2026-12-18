@@ -94,7 +94,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if target.exists():
         print(f"{target} already exists; leaving it alone.")
         return 0
-    target.write_text(CONFIG_TEMPLATE)
+    target.write_text(CONFIG_TEMPLATE, encoding="utf-8")
     print(f"Wrote {target}. Fill in two test users to turn on the cross-user check.")
     return 0
 

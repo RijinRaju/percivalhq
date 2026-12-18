@@ -52,7 +52,7 @@ def is_client_file(root: Path, path: Path) -> bool:
         return True
     if path.suffix in {".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}:
         try:
-            head = path.read_text(errors="ignore")[:200]
+            head = path.read_text(encoding="utf-8", errors="ignore")[:200]
         except OSError:
             return False
         if re.match(r"\s*['\"]use client['\"]", head):
@@ -75,7 +75,7 @@ def detect_stack(root: Path) -> Stack:
     pkg = root / "package.json"
     if pkg.exists():
         try:
-            data = json.loads(pkg.read_text())
+            data = json.loads(pkg.read_text(encoding="utf-8-sig"))
         except json.JSONDecodeError:
             data = {}
         deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
@@ -105,7 +105,7 @@ def detect_stack(root: Path) -> Stack:
     reqs = root / "requirements.txt"
     pyproject = root / "pyproject.toml"
     if reqs.exists() or pyproject.exists():
-        text = (reqs.read_text() if reqs.exists() else "") + (pyproject.read_text() if pyproject.exists() else "")
+        text = (reqs.read_text(encoding="utf-8") if reqs.exists() else "") + (pyproject.read_text(encoding="utf-8") if pyproject.exists() else "")
         lowered = text.lower()
         framework = "fastapi" if "fastapi" in lowered else ("flask" if "flask" in lowered else "")
         install = "pip install -r requirements.txt" if reqs.exists() else "pip install ."
@@ -118,6 +118,21 @@ def detect_stack(root: Path) -> Stack:
             start = "python main.py"
         return Stack("python", framework, start, install, 8000)
     return Stack("unknown")
+
+
+MANIFESTS = ("package.json", "requirements.txt", "pyproject.toml")
+
+
+def nested_apps(root: Path) -> list[str]:
+    """Subfolders holding an app when the root holds none (a backend/ + frontend/ monorepo), else []."""
+    if any((root / m).exists() for m in MANIFESTS):
+        return []
+    found = []
+    for sub in sorted(root.iterdir()):
+        if sub.is_dir() and sub.name not in SKIP_DIRS and not sub.name.startswith("."):
+            if any((sub / m).exists() for m in MANIFESTS):
+                found.append(sub.name)
+    return found
 
 
 def _guess_app_module(root: Path) -> str:
@@ -156,7 +171,7 @@ def discover_routes(root: Path) -> list[str]:
         rel = f.relative_to(root).as_posix()
         if any(rel.startswith(d + "/") for d in CLIENT_BUILD_DIRS):
             continue
-        text = f.read_text(errors="ignore")
+        text = f.read_text(encoding="utf-8", errors="ignore")
         pattern = _FASTAPI_RE if f.suffix == ".py" else _EXPRESS_RE
         for method, path in pattern.findall(text):
             if method in ("get", "api_route"):
@@ -200,7 +215,7 @@ def load_config(root: Path) -> Config:
     path = root / "percival.toml"
     if not path.exists():
         return Config()
-    data = tomllib.loads(path.read_text())
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
     app = data.get("app", {})
     users = []
     for u in data.get("users", []):
