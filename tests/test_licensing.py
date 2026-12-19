@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 
 import httpx
@@ -131,6 +132,7 @@ def test_expired_launch_pass(tmp_path, polar):
     assert plan.name == "free" and "expired" in plan.note
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX file modes; the file sits in the user profile")
 def test_license_file_is_private(tmp_path, polar):
     licensing.activate("PRO-1", tmp_path, client=polar.client())
     assert (licensing.config_dir() / "license.json").stat().st_mode & 0o077 == 0

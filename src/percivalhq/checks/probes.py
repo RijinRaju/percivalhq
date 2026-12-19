@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 import shlex
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 
 import httpx
@@ -27,6 +29,7 @@ STACK_TRACE_RE = re.compile(
     r"File \"[^\"]+\.py\", line \d+|PrismaClient\w*Error|SequelizeDatabaseError|"
     r"syntax error at or near|ER_PARSE_ERROR|SQLSTATE\[|psycopg2?\.errors\.",
 )
+PARALLEL_REQUESTS = 8  # gentle enough for a dev server, much faster than one at a time
 ID_PLACEHOLDERS = ["1", "2", "00000000-0000-0000-0000-000000000001"]
 ERROR_PROBE_VALUES = ["%27", "-1", "not-a-real-id-%22%3E"]
 
@@ -61,9 +64,16 @@ class Prober:
         self.base = base_url.rstrip("/")
         self.config = config
         self.canaries = canaries or {}
-        self.client = client or httpx.Client(timeout=15, follow_redirects=False)
+        self.client = client or httpx.Client(
+            timeout=15, follow_redirects=False, limits=httpx.Limits(max_connections=PARALLEL_REQUESTS * 2)
+        )
         self.findings: list[Finding] = []
         self._canary_hits: set[str] = set()
+        self._lock = threading.Lock()
+
+    def _add(self, finding: Finding) -> None:
+        with self._lock:
+            self.findings.append(finding)
 
     def get(self, path: str, headers: dict[str, str] | None = None) -> httpx.Response | None:
         url = path if path.startswith("http") else f"{self.base}{path}"
@@ -71,8 +81,9 @@ class Prober:
             resp = self.client.get(url, headers=headers or {})
         except httpx.HTTPError:
             return None
-        self._check_canaries(url, resp)
-        self._check_stack_trace(url, resp)
+        with self._lock:
+            self._check_canaries(url, resp)
+            self._check_stack_trace(url, resp)
         return resp
 
     # --- canary ---------------------------------------------------------
@@ -121,24 +132,24 @@ class Prober:
         )
 
     # --- IDOR -----------------------------------------------------------
-    def probe_idor(self) -> None:
-        users = [u for u in self.config.users if u.owns]
-        for owner in users:
-            for path in owner.owns:
-                own = self.get(path, owner.headers)
-                if own is None or not _looks_like_data(own):
-                    continue
-                anon = self.get(path)
-                if anon is not None and _looks_like_data(anon) and _similar(anon.text, own.text) > 0.9:
-                    self.findings.append(self._idor_finding(path, owner, None, anon))
-                    continue
-                for attacker in self.config.users:
-                    if attacker is owner:
-                        continue
-                    stolen = self.get(path, attacker.headers)
-                    if stolen is not None and _looks_like_data(stolen) and _similar(stolen.text, own.text) > 0.9:
-                        self.findings.append(self._idor_finding(path, owner, attacker, stolen))
-                        break
+    def idor_tasks(self) -> list:
+        return [(self._idor_one, owner, path) for owner in self.config.users if owner.owns for path in owner.owns]
+
+    def _idor_one(self, owner: TestUser, path: str) -> None:
+        own = self.get(path, owner.headers)
+        if own is None or not _looks_like_data(own):
+            return
+        anon = self.get(path)
+        if anon is not None and _looks_like_data(anon) and _similar(anon.text, own.text) > 0.9:
+            self._add(self._idor_finding(path, owner, None, anon))
+            return
+        for attacker in self.config.users:
+            if attacker is owner:
+                continue
+            stolen = self.get(path, attacker.headers)
+            if stolen is not None and _looks_like_data(stolen) and _similar(stolen.text, own.text) > 0.9:
+                self._add(self._idor_finding(path, owner, attacker, stolen))
+                return
 
     def _idor_finding(self, path: str, owner: TestUser, attacker: TestUser | None, resp: httpx.Response) -> Finding:
         url = f"{self.base}{path}"
@@ -169,39 +180,40 @@ class Prober:
         )
 
     # --- anonymous exposure ----------------------------------------------
-    def probe_routes(self, routes: list[str]) -> None:
+    def route_tasks(self, routes: list[str]) -> list:
         owned = {p.split("?")[0] for u in self.config.users for p in u.owns}
-        for route in routes:
-            if not route.startswith("/api") and not SENSITIVE_ROUTE_RE.search(route):
+        return [(self._route_one, route, owned) for route in dict.fromkeys(routes)
+                if route.startswith("/api") or SENSITIVE_ROUTE_RE.search(route)]
+
+    def _route_one(self, route: str, owned: set[str]) -> None:
+        concrete = [route] if "{" not in route else [re.sub(r"\{\w+\}", value, route) for value in ID_PLACEHOLDERS]
+        for path in concrete:
+            if path in owned:
                 continue
-            concrete = [route.replace("{", "").replace("}", "")] if "{" not in route else [
-                re.sub(r"\{\w+\}", value, route) for value in ID_PLACEHOLDERS
-            ]
-            for path in concrete:
-                if path in owned:
-                    continue
-                resp = self.get(path)
-                if resp is not None and _looks_like_data(resp) and SENSITIVE_ROUTE_RE.search(route):
-                    self.findings.append(
-                        Finding(
-                            check="exposure",
-                            rule="exposure.anonymous-data",
-                            severity="high",
-                            title=f"{route} returns data without a login",
-                            location=f"{self.base}{path}",
-                            evidence=f"HTTP 200 JSON, {len(resp.text)} bytes: {resp.text[:80]!r}",
-                            proof=curl(f"{self.base}{path}"),
-                            fix="If this data is not meant to be public, check the session at the top of the "
-                                "handler and return 401 without one. If it is public on purpose, ignore this.",
-                        )
+            resp = self.get(path)
+            if resp is not None and _looks_like_data(resp) and SENSITIVE_ROUTE_RE.search(route):
+                self._add(
+                    Finding(
+                        check="exposure",
+                        rule="exposure.anonymous-data",
+                        severity="high",
+                        title=f"{route} returns data without a login",
+                        location=f"{self.base}{path}",
+                        evidence=f"HTTP 200 JSON, {len(resp.text)} bytes: {resp.text[:80]!r}",
+                        proof=curl(f"{self.base}{path}"),
+                        fix="If this data is not meant to be public, check the session at the top of the "
+                            "handler and return 401 without one. If it is public on purpose, ignore this.",
                     )
-                    break
-            if "{" in route:
-                for bad in ERROR_PROBE_VALUES:
-                    self.get(re.sub(r"\{\w+\}", bad, route))
+                )
+                break
+        if "{" in route:
+            for bad in ERROR_PROBE_VALUES:
+                self.get(re.sub(r"\{\w+\}", bad, route))
 
     def run(self, routes: list[str]) -> list[Finding]:
-        self.probe_idor()
-        self.probe_routes(routes + self.config.extra_routes)
-        self.get("/")
+        """Run every probe. Requests go out in parallel; each task is independent and read-only."""
+        tasks = self.idor_tasks() + self.route_tasks(routes + self.config.extra_routes) + [(self.get, "/")]
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            for future in [pool.submit(fn, *args) for fn, *args in tasks]:
+                future.result()
         return self.findings

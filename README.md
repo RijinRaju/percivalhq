@@ -16,23 +16,27 @@ Windsurf and others) makes the change over MCP.
 | --- | --- | --- |
 | Leaked keys | Stripe, OpenAI, Anthropic, AWS, GitHub and Supabase `service_role` keys in client code or build output, secrets in `NEXT_PUBLIC_` / `VITE_` vars, env files committed to git | nothing |
 | Fake packages | dependencies that don't exist on npm or PyPI (AI-invented names), typosquats of popular packages, brand-new unknown packages | internet (package names only) |
-| Cross-user leaks (IDOR) | user A can read user B's data, or anyone can with no login | Docker or `--url`, two test users |
-| Open endpoints | API routes that return data with no login | Docker or `--url` |
-| Error leaks | stack traces and database errors sent to the browser | Docker or `--url` |
-| Secret echo | the server returns one of your secrets in a response | Docker |
+| Cross-user leaks (IDOR) | user A can read user B's data, or anyone can with no login | a running app (started for you), two test users |
+| Open endpoints | API routes that return data with no login | a running app (started for you) |
+| Error leaks | stack traces and database errors sent to the browser | a running app (started for you) |
+| Secret echo | the server returns one of your secrets in a response | started for you (not `--url`) |
 
-### How the sandbox works
+### Where your app runs during the attack scan
 
-`scan` copies your app into a fresh Docker container. Every value from your env files is replaced with a
-fake canary value (`prcv_…`) so real keys never enter the sandbox, and the port is published on
-`127.0.0.1` only. Percival then sends read-only GET requests and watches for canaries in responses. The
-container and the copy are deleted at the end.
+Static results print within a few seconds. Then Percival starts your app and attacks it:
 
-Without Docker, the static checks still run. You can also probe an app you started yourself:
+- **Docker installed and running:** your app is copied into a fresh container. Every value from your env
+  files is replaced with a fake canary value (`prcv_…`) so real keys never enter it, and the port is
+  published on `127.0.0.1` only. Dependencies are installed once and kept as a local image, so later scans
+  only copy your code and start it; they reinstall only when a manifest or lockfile changes.
+- **No Docker:** Percival starts your app the normal way (`npm run dev`, `uvicorn` …) on `127.0.0.1` with
+  the same fake keys, and removes secret-looking variables inherited from your shell. Your dependencies
+  must already be installed. This is not isolated like the container, but the probes only send read-only
+  GET requests and the app is stopped afterwards.
+- **An app you already run, or a preview deploy:** `uvx percivalhq scan --url http://127.0.0.1:3000`
 
-```bash
-uvx percivalhq scan --url http://127.0.0.1:3000
-```
+Pick one yourself with `--mode sandbox` or `--mode local`. Probes run in parallel, and npm/PyPI answers
+are cached for a day.
 
 ## Fix it with your coding agent
 
@@ -97,7 +101,7 @@ a day and keeps working offline for up to 7 days.
 ## Commands
 
 ```
-percivalhq scan [PATH] [--url URL] [--static-only] [--offline] [--json] [--fail-on LEVEL]
+percivalhq scan [PATH] [--url URL] [--mode auto|sandbox|local] [--static-only] [--offline] [--json] [--fail-on LEVEL]
 percivalhq retest [FINDING_ID] [--path PATH] [--url URL] [--json]
 percivalhq init [PATH]
 percivalhq activate KEY [--path PATH]

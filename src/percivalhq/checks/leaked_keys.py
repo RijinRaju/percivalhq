@@ -65,7 +65,7 @@ def scan_leaked_keys(root: Path) -> list[Finding]:
     for path in iter_files(root):
         rel = path.relative_to(root).as_posix()
         try:
-            text = path.read_text(errors="ignore")
+            text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
 

@@ -6,7 +6,7 @@ import httpx
 
 from percivalhq.checks.leaked_keys import scan_leaked_keys
 from percivalhq.checks.packages import Dep, read_dependencies, scan_packages, typo_target
-from percivalhq.project import detect_stack, discover_routes
+from percivalhq.project import detect_stack, discover_routes, load_config, nested_apps
 from percivalhq.sandbox import build_canary_env
 
 # Test values are assembled at runtime so no file in this repo contains a key-shaped literal.
@@ -117,3 +117,40 @@ def test_canary_env_never_keeps_real_secrets(tmp_path):
     assert env["NEXT_PUBLIC_SUPABASE_URL"] == "https://abc.supabase.co"
     assert env["NEXT_PUBLIC_SERVICE_ROLE_KEY"].startswith("prcv_")
     assert set(canaries) == {"STRIPE_SECRET_KEY", "DATABASE_URL", "NEXT_PUBLIC_SERVICE_ROLE_KEY"}
+
+
+def test_canary_env_keeps_plain_settings(tmp_path):
+    (tmp_path / DOTENV).write_text(
+        'DEBUG=true\nACCESS_TOKEN_EXPIRE_MINUTES=60\nALLOWED_ORIGINS=["http://localhost:3000"]\n'
+        "WORKERS=4\nAPI_KEY=12345\nPORTS=[1]\n"
+        'ENVIRONMENT=production\nREDIS_URL=redis://localhost:6379/0\nBROKERS=["redis://u:p@h"]\n'
+        f'EXTRA=["{FAKE_STRIPE}"]\n'
+    )
+    env, canaries = build_canary_env(tmp_path)
+    assert env["DEBUG"] == "true" and env["ACCESS_TOKEN_EXPIRE_MINUTES"] == "60" and env["WORKERS"] == "4"
+    assert env["ALLOWED_ORIGINS"] == '["http://localhost:3000"]' and env["PORTS"] == "[1]"
+    # A secret-sounding name, a URL, a free-form string, credentials or a key inside a list are still replaced.
+    assert set(canaries) == {"API_KEY", "ENVIRONMENT", "REDIS_URL", "BROKERS", "EXTRA"}
+
+
+def test_non_ascii_project_files_are_read_as_utf8(tmp_path):
+    # On Windows the default encoding is cp1252, where these bytes cannot be decoded.
+    (tmp_path / "package.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps({"description": "Caf\u00cd \u00dd", "dependencies": {"react": "19"}},
+                                     ensure_ascii=False).encode("utf-8")
+    )
+    (tmp_path / "percival.toml").write_bytes("# M\u00cdnus\n[app]\nport = 3001\n".encode("utf-8"))
+    assert [d.name for d in read_dependencies(tmp_path)] == ["react"]
+    assert detect_stack(tmp_path).kind == "node"
+    assert load_config(tmp_path).port == 3001
+
+
+def test_nested_apps_are_pointed_out(tmp_path):
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "backend" / "requirements.txt").write_text("fastapi\n")
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / "package.json").write_text("{}")
+    (tmp_path / "node_modules").mkdir()
+    assert nested_apps(tmp_path) == ["backend", "frontend"]
+    (tmp_path / "package.json").write_text("{}")
+    assert nested_apps(tmp_path) == []

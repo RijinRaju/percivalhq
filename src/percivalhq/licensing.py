@@ -105,13 +105,13 @@ def save_license(data: dict) -> None:
     path = _license_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(data, handle, indent=2)
 
 
 def load_license() -> dict | None:
     try:
-        return json.loads(_license_path().read_text())
+        return json.loads(_license_path().read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -126,7 +126,7 @@ def _month() -> str:
 
 def attack_scans_used() -> int:
     try:
-        data = json.loads(_usage_path().read_text())
+        data = json.loads(_usage_path().read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return 0
     return int(data.get(_month(), 0))
@@ -136,11 +136,11 @@ def record_attack_scan() -> None:
     path = _usage_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         data = {}
     month = _month()
-    path.write_text(json.dumps({month: int(data.get(month, 0)) + 1}))  # keep only this month
+    path.write_text(json.dumps({month: int(data.get(month, 0)) + 1}), encoding="utf-8")  # keep only this month
 
 
 # --- Polar calls -------------------------------------------------------------

@@ -1,12 +1,15 @@
 """Throwaway Docker sandbox for the live probes.
 
-The app is copied into a fresh container (no bind mount of your folder), every env value is replaced
-with a canary (fake secret prefixed prcv_), the port is published on 127.0.0.1 only, and the container
+The app is copied into a fresh container (no bind mount of your folder), every env value that could be a
+secret is replaced with a canary (fake secret prefixed prcv_; plain flags, numbers and JSON lists are kept so
+the app can still parse its settings), the port is published on 127.0.0.1 only, and the container
 and copy are destroyed afterwards. Real keys never enter the sandbox.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import secrets as _random
 import shutil
@@ -21,11 +24,16 @@ from pathlib import Path
 
 import httpx
 
-from percivalhq.checks.leaked_keys import PUBLIC_OK_RE, PUBLIC_PREFIXES, SECRET_NAME_RE
+from percivalhq.checks.leaked_keys import JWT_RE, PATTERNS, PUBLIC_OK_RE, PUBLIC_PREFIXES, SECRET_NAME_RE
 from percivalhq.project import ENV_PREFIX, SKIP_DIRS, Config, detect_stack, is_env_file
 
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 COPY_IGNORE = SKIP_DIRS | {".next", "dist", "build", "out"}
+# Names that may hold a credential even when the value looks harmless; their values are always replaced.
+SECRET_HINT_RE = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|AUTH|CREDENTIAL|PRIVATE|SALT|SIGN|CERT|DSN|URL|URI|CONN")
+SECRET_SUFFIX_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASS|PASSWORD|PWD|PIN|CODE|OTP)$")
+BOOL_RE = re.compile(r"^(?:true|false|yes|no|on|off)$", re.IGNORECASE)
+SHORT_NUMBER_RE = re.compile(r"^-?\d{1,6}(?:\.\d+)?$")
 # Keep the shape of well-known keys so SDKs accept the format, but always as invalid test-mode values.
 SHAPE_PREFIXES = [
     ("sk_live_", "sk_test_"), ("sk_test_", "sk_test_"), ("rk_live_", "rk_test_"), ("pk_live_", "pk_test_"),
@@ -58,6 +66,31 @@ def canary_value(name: str, original: str) -> str:
     return token
 
 
+def is_plain_setting(name: str, value: str) -> bool:
+    """True for config values that cannot be a credential: flags, numbers and JSON lists such as CORS origins.
+
+    Replacing these with a canary breaks apps that parse them (pydantic-settings fails on `ALLOWED_ORIGINS=prcv_...`
+    for a list[str] field), so the sandbox keeps them. Anything whose name or value hints at a secret is still replaced.
+    """
+    upper = name.upper()
+    if BOOL_RE.match(value):
+        return True  # a flag carries no secret, whatever its name
+    if SHORT_NUMBER_RE.match(value):
+        # Durations, ports and counts (ACCESS_TOKEN_EXPIRE_MINUTES=60). A number named like a key or PIN is replaced.
+        return not SECRET_SUFFIX_RE.search(upper)
+    if SECRET_HINT_RE.search(upper):
+        return False
+    if any(p.search(value) for _, _, p, _ in PATTERNS) or JWT_RE.search(value):
+        return False
+    if value[:1] in "[{":
+        try:
+            json.loads(value)
+        except ValueError:
+            return False
+        return "@" not in value  # no user:pass@host inside
+    return False
+
+
 def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     """Return (env for the sandbox, canaries planted). Public non-secret values are kept as is."""
     env: dict[str, str] = {}
@@ -65,7 +98,7 @@ def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
     for path in sorted(root.iterdir()):
         if not path.is_file() or not is_env_file(path) or path.name.endswith((".example", ".sample", ".template")):
             continue
-        for line in path.read_text(errors="ignore").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
             m = ENV_LINE_RE.match(line)
             if not m:
                 continue
@@ -75,6 +108,9 @@ def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
             looks_secret = SECRET_NAME_RE.search(bare) and not PUBLIC_OK_RE.search(bare)
             if prefix and not looks_secret and not value.startswith(("sk_", "rk_", "sk-")):
                 env[name] = value  # already public in the browser bundle, keeps the client working
+                continue
+            if not looks_secret and is_plain_setting(name, value):
+                env[name] = value  # a flag, number or list the app must be able to parse
                 continue
             if name in canaries:
                 continue
@@ -108,9 +144,84 @@ class Sandbox:
         return (proc.stdout + proc.stderr)[-6000:]
 
 
+DEP_FILES = [
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+    "requirements.txt", "requirements-dev.txt", "pyproject.toml", "poetry.lock", "uv.lock", "Pipfile.lock",
+    "prisma/schema.prisma",
+]
+SANDBOX_FLAGS = [
+    # Only what package managers need to unpack files as root inside the container.
+    "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
+    "--cap-add", "SETUID", "--cap-add", "SETGID",
+    "--security-opt", "no-new-privileges",
+    "--memory", "3g", "--pids-limit", "1024",
+]
+
+
+def deps_fingerprint(root: Path, image: str, install: str) -> str:
+    """Hash of everything that decides the installed dependencies. Code changes don't change it."""
+    digest = hashlib.sha256(f"{image}\n{install}\n".encode())
+    for name in DEP_FILES:
+        path = root / name
+        if path.is_file():
+            digest.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()[:16]
+
+
+def _project_id(root: Path) -> str:
+    return hashlib.sha256(str(root).encode()).hexdigest()[:12]
+
+
+def _copy_app(root: Path, dest: Path, env_text: str) -> None:
+    shutil.copytree(root, dest, ignore=lambda d, names: [
+        n for n in names if n in COPY_IGNORE or n == ENV_PREFIX or n.startswith(ENV_PREFIX + ".")
+    ])
+    # The app reads the same dotenv file names it expects, filled with canaries.
+    for path in root.iterdir():
+        if path.is_file() and is_env_file(path) and not path.name.endswith((".example", ".sample", ".template")):
+            (dest / path.name).write_text(env_text, encoding="utf-8")
+
+
+def _image_exists(tag: str) -> bool:
+    return _docker("image", "inspect", tag, check=False).returncode == 0
+
+
+def _build_deps_image(root: Path, app_copy: Path, env_file: Path, image: str, install: str, tag: str,
+                      timeout: int, log) -> None:
+    """Install dependencies once in a throwaway container and save the result as a local image.
+    Later scans start from it and skip the install unless a manifest or lockfile changed."""
+    name = f"percival-build-{uuid.uuid4().hex[:10]}"
+    log(f"  installing dependencies in {image} (first run for this dependency set, cached afterwards)")
+    try:
+        _docker("create", "--name", name, "--label", "percivalhq=1", "--env-file", str(env_file),
+                *SANDBOX_FLAGS, "-w", "/app", image, "sh", "-c", install, timeout=300)
+        _docker("cp", f"{app_copy}/.", f"{name}:/app", timeout=300)
+        _docker("start", name)
+        try:
+            code = _docker("wait", name, timeout=timeout).stdout.strip()
+        except subprocess.TimeoutExpired as exc:
+            raise SandboxError(f"Installing dependencies took longer than {timeout}s.") from exc
+        if code != "0":
+            logs = _docker("logs", "--tail", "40", name, check=False)
+            raise SandboxError("Installing dependencies failed. Last log lines:\n" + (logs.stdout + logs.stderr)[-4000:])
+        project = _project_id(root)
+        _docker("commit", "--change", f"LABEL percivalhq.project={project}", name, tag, timeout=600)
+        # Drop older dependency images of this project so the cache does not pile up.
+        old = _docker("images", "-q", "--filter", f"label=percivalhq.project={project}", check=False).stdout.split()
+        new_id = _docker("image", "inspect", "-f", "{{.Id}}", tag, check=False).stdout.strip()
+        for image_id in set(old):
+            if not new_id.endswith(image_id) and image_id not in new_id:
+                _docker("rmi", image_id, check=False)
+    finally:
+        _docker("rm", "-f", "-v", name, check=False, timeout=120)
+
+
 @contextmanager
 def boot(root: Path, config: Config, log=print):
-    """Boot the app in a sandbox and yield a Sandbox. Always destroys it on exit."""
+    """Boot the app in a sandbox and yield a Sandbox. Always destroys the container on exit.
+
+    Dependencies are installed once per dependency set and kept as a local image
+    (percivalhq-cache:<project>-<fingerprint>), so repeat scans only copy the code and start the app."""
     root = root.resolve()
     stack = detect_stack(root)
     start = config.start or stack.start_cmd
@@ -128,30 +239,29 @@ def boot(root: Path, config: Config, log=print):
     name = f"percival-{uuid.uuid4().hex[:10]}"
     host_port = _free_port()
     try:
-        app_copy = workdir / "app"
-        shutil.copytree(root, app_copy, ignore=lambda d, names: [
-            n for n in names if n in COPY_IGNORE or n == ENV_PREFIX or n.startswith(ENV_PREFIX + ".")
-        ])
-        # The app reads the same dotenv file names it expects, filled with canaries.
         env_text = "".join(f"{k}={v}\n" for k, v in env.items())
-        for path in root.iterdir():
-            if path.is_file() and is_env_file(path) and not path.name.endswith((".example", ".sample", ".template")):
-                (app_copy / path.name).write_text(env_text)
+        app_copy = workdir / "app"
+        _copy_app(root, app_copy, env_text)
         env_file = workdir / "sandbox.env"
-        env_file.write_text(env_text + f"PORT={port}\nHOST=0.0.0.0\nHOSTNAME=0.0.0.0\n")
+        env_file.write_text(env_text + f"PORT={port}\nHOST=0.0.0.0\nHOSTNAME=0.0.0.0\n", encoding="utf-8")
 
-        log(f"  booting {stack.framework or stack.kind} app in {image} (container {name})")
+        run_image, command = image, start
+        if install and install.strip() not in ("true", ":"):
+            tag = f"percivalhq-cache:{_project_id(root)}-{deps_fingerprint(root, image, install)}"
+            if _image_exists(tag):
+                log("  reusing installed dependencies (no manifest or lockfile changed)")
+            else:
+                _build_deps_image(root, app_copy, env_file, image, install, tag, max(config.boot_timeout, 600), log)
+            run_image = tag
+
+        log(f"  starting {stack.framework or stack.kind} app (container {name})")
         _docker(
             "create", "--name", name,
             "--label", "percivalhq=1",
             "-p", f"127.0.0.1:{host_port}:{port}",
             "--env-file", str(env_file),
-            # Only what package managers need to unpack files as root inside the container.
-            "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
-            "--cap-add", "SETUID", "--cap-add", "SETGID",
-            "--security-opt", "no-new-privileges",
-            "--memory", "3g", "--pids-limit", "1024",
-            "-w", "/app", image, "sh", "-c", f"{install} && {start}",
+            *SANDBOX_FLAGS,
+            "-w", "/app", run_image, "sh", "-c", command,
             timeout=300,
         )
         _docker("cp", f"{app_copy}/.", f"{name}:/app", timeout=300)
@@ -174,12 +284,12 @@ def _wait_until_up(sandbox: Sandbox, timeout: int, log) -> None:
         if state == "false":
             raise SandboxError("The app exited during boot. Last log lines:\n" + sandbox.logs())
         try:
-            httpx.get(sandbox.url, timeout=5)
+            httpx.get(sandbox.url, timeout=3)
             return
         except httpx.HTTPError:
             pass
         if time.time() - last_note > 30:
             log("  waiting for the app to install and start…")
             last_note = time.time()
-        time.sleep(2)
+        time.sleep(0.5)
     raise SandboxError(f"The app did not answer on its port within {timeout}s. Last log lines:\n" + sandbox.logs())

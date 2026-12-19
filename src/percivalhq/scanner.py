@@ -11,7 +11,8 @@ from percivalhq.checks.packages import scan_packages
 from percivalhq.checks.probes import Prober
 from percivalhq import licensing
 from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
-from percivalhq.project import discover_routes, load_config
+from percivalhq.project import discover_routes, load_config, nested_apps
+from percivalhq.local import run_locally
 from percivalhq.sandbox import SandboxError, boot, docker_available
 
 STATIC_CHECKS = {"secrets", "packages"}
@@ -22,7 +23,7 @@ LIVE_CHECKS = {"idor", "exposure", "errors", "canary"}
 class ScanResult:
     findings: list[Finding]
     notes: list[str] = field(default_factory=list)
-    live: str = "skipped"  # skipped | sandbox | url | failed | limit
+    live: str = "skipped"  # skipped | sandbox | local | url | failed | limit
 
     def summary(self) -> dict:
         counts: dict[str, int] = {}
@@ -40,7 +41,14 @@ def run_scan(
     log=lambda *_: None,
     save: bool = True,
     metered: bool = True,
+    runner: str = "auto",
+    on_static=None,
 ) -> ScanResult:
+    """Static checks first (seconds), then the live probes.
+
+    runner: "auto" uses the Docker sandbox when Docker is running and otherwise starts the app on this
+    machine with fake keys; "sandbox" or "local" forces one. A url (or [app] url) skips both.
+    on_static: called with the static findings as soon as they are ready, before any app is started."""
     root = path.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"{root} is not a folder")
@@ -48,6 +56,13 @@ def run_scan(
     wanted = checks or (STATIC_CHECKS | LIVE_CHECKS)
     findings: list[Finding] = []
     notes: list[str] = []
+    apps = nested_apps(root)
+    if apps:
+        notes.append(
+            "No package.json, requirements.txt or pyproject.toml at the top of this folder, so the package check and "
+            f"the sandbox had nothing to work with. Apps found in: {', '.join(apps)}. Scan each one, e.g. "
+            f"`uvx percivalhq scan {apps[0]}`."
+        )
 
     if "secrets" in wanted:
         log("checking for leaked keys")
@@ -58,6 +73,9 @@ def run_scan(
         else:
             log("checking dependencies against npm and PyPI")
             findings += scan_packages(root)
+
+    if on_static is not None:
+        on_static(sort_findings([f for f in findings if f.check in wanted]))
 
     mode = "skipped"
     if live and wanted & LIVE_CHECKS and metered:
@@ -75,22 +93,31 @@ def run_scan(
             findings += Prober(target, config).run(routes)
             mode = "url"
             notes.append("Probed an app you started yourself, so the canary-secret check did not run.")
-        elif docker_available():
-            log("starting the sandbox")
-            try:
-                with boot(root, config, log=log) as sandbox:
-                    log(f"probing {sandbox.url} ({len(routes)} routes found)")
-                    findings += Prober(sandbox.url, config, canaries=sandbox.canaries).run(routes)
-                mode = "sandbox"
-            except SandboxError as exc:
-                mode = "failed"
-                notes.append(f"Live checks did not run: {exc}")
         else:
-            notes.append("Docker is not running, so only the static checks ran. Start Docker, or pass --url.")
-        if mode in ("sandbox", "url") and not [u for u in config.users if u.owns]:
+            use_docker = runner == "sandbox" or (runner == "auto" and docker_available())
+            if runner == "sandbox" and not docker_available():
+                mode = "failed"
+                notes.append("Docker is not running. Start Docker, or drop --mode sandbox to run without it.")
+            else:
+                starter, mode_name = (boot, "sandbox") if use_docker else (run_locally, "local")
+                log("starting the sandbox" if use_docker else (
+                    "starting the app on this machine" if runner == "local"
+                    else "Docker is not running: starting the app on this machine instead"))
+                try:
+                    with starter(root, config, log=log) as app:
+                        log(f"probing {app.url} ({len(routes)} routes found)")
+                        findings += Prober(app.url, config, canaries=app.canaries).run(routes)
+                    mode = mode_name
+                    if not use_docker:
+                        notes.append("Ran without Docker: the app ran on this machine with fake keys instead of in an "
+                                     "isolated container. Install Docker for full isolation.")
+                except SandboxError as exc:
+                    mode = "failed"
+                    notes.append(f"Live checks did not run: {exc}")
+        if mode in ("sandbox", "local", "url") and not [u for u in config.users if u.owns]:
             notes.append("Add two test users to percival.toml (`uvx percivalhq init`) to run the cross-user IDOR check.")
 
-    if metered and mode in ("sandbox", "url"):
+    if metered and mode in ("sandbox", "local", "url"):
         licensing.record_attack_scan()
 
     findings = [f for f in findings if f.check in wanted]
@@ -117,6 +144,7 @@ def run_retest(path: Path, finding_id: str | None = None, url: str | None = None
         root,
         url=url or previous["meta"].get("url") or None,
         live=needs_live,
+        runner="local" if previous["meta"].get("live") == "local" else "auto",
         checks=checks or None,
         log=log,
         save=False,

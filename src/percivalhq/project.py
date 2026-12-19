@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -24,25 +25,37 @@ def is_env_file(path: Path) -> bool:
 
 
 def iter_files(root: Path, include_build: bool = True):
-    """Yield project files worth scanning, skipping dependencies and VCS data."""
-    for path in root.rglob("*"):
-        rel = path.relative_to(root)
-        parts = rel.parts
-        if any(p in SKIP_DIRS for p in parts):
-            continue
-        if parts and parts[0] == ".next":
-            if not include_build or not rel.as_posix().startswith(".next/static"):
-                continue  # server bundles and caches are not shipped to the browser
-        if not path.is_file():
-            continue
-        if path.suffix not in SOURCE_EXTS and not is_env_file(path):
-            continue
-        try:
-            if path.stat().st_size > MAX_FILE_BYTES:
+    """Yield project files worth scanning, skipping dependencies and VCS data.
+
+    Uses os.walk and prunes skipped folders before descending, so node_modules and virtualenvs
+    (often 100k+ files) are never listed at all."""
+    root_str = str(root)
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        rel_dir = os.path.relpath(dirpath, root_str).replace(os.sep, "/")
+        rel_dir = "" if rel_dir == "." else rel_dir
+        keep = []
+        for d in dirnames:
+            if d in SKIP_DIRS:
                 continue
-        except OSError:
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            if rel == ".next" and not include_build:
+                continue
+            if rel.startswith(".next/") and not (rel == ".next/static" or rel.startswith(".next/static/")):
+                continue  # server bundles and caches are not shipped to the browser
+            keep.append(d)
+        dirnames[:] = keep
+        if rel_dir == ".next":
             continue
-        yield path
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.suffix not in SOURCE_EXTS and not is_env_file(path):
+                continue
+            try:
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            yield path
 
 
 def is_client_file(root: Path, path: Path) -> bool:
@@ -52,7 +65,7 @@ def is_client_file(root: Path, path: Path) -> bool:
         return True
     if path.suffix in {".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"}:
         try:
-            head = path.read_text(errors="ignore")[:200]
+            head = path.read_text(encoding="utf-8", errors="ignore")[:200]
         except OSError:
             return False
         if re.match(r"\s*['\"]use client['\"]", head):
@@ -75,7 +88,7 @@ def detect_stack(root: Path) -> Stack:
     pkg = root / "package.json"
     if pkg.exists():
         try:
-            data = json.loads(pkg.read_text())
+            data = json.loads(pkg.read_text(encoding="utf-8-sig"))
         except json.JSONDecodeError:
             data = {}
         deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
@@ -105,7 +118,7 @@ def detect_stack(root: Path) -> Stack:
     reqs = root / "requirements.txt"
     pyproject = root / "pyproject.toml"
     if reqs.exists() or pyproject.exists():
-        text = (reqs.read_text() if reqs.exists() else "") + (pyproject.read_text() if pyproject.exists() else "")
+        text = (reqs.read_text(encoding="utf-8") if reqs.exists() else "") + (pyproject.read_text(encoding="utf-8") if pyproject.exists() else "")
         lowered = text.lower()
         framework = "fastapi" if "fastapi" in lowered else ("flask" if "flask" in lowered else "")
         install = "pip install -r requirements.txt" if reqs.exists() else "pip install ."
@@ -118,6 +131,21 @@ def detect_stack(root: Path) -> Stack:
             start = "python main.py"
         return Stack("python", framework, start, install, 8000)
     return Stack("unknown")
+
+
+MANIFESTS = ("package.json", "requirements.txt", "pyproject.toml")
+
+
+def nested_apps(root: Path) -> list[str]:
+    """Subfolders holding an app when the root holds none (a backend/ + frontend/ monorepo), else []."""
+    if any((root / m).exists() for m in MANIFESTS):
+        return []
+    found = []
+    for sub in sorted(root.iterdir()):
+        if sub.is_dir() and sub.name not in SKIP_DIRS and not sub.name.startswith("."):
+            if any((sub / m).exists() for m in MANIFESTS):
+                found.append(sub.name)
+    return found
 
 
 def _guess_app_module(root: Path) -> str:
@@ -156,7 +184,7 @@ def discover_routes(root: Path) -> list[str]:
         rel = f.relative_to(root).as_posix()
         if any(rel.startswith(d + "/") for d in CLIENT_BUILD_DIRS):
             continue
-        text = f.read_text(errors="ignore")
+        text = f.read_text(encoding="utf-8", errors="ignore")
         pattern = _FASTAPI_RE if f.suffix == ".py" else _EXPRESS_RE
         for method, path in pattern.findall(text):
             if method in ("get", "api_route"):
@@ -200,7 +228,7 @@ def load_config(root: Path) -> Config:
     path = root / "percival.toml"
     if not path.exists():
         return Config()
-    data = tomllib.loads(path.read_text())
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
     app = data.get("app", {})
     users = []
     for u in data.get("users", []):

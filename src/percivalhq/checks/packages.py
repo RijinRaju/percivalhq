@@ -8,7 +8,9 @@ and asks the public npm and PyPI registries about each dependency. Only package 
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -61,7 +63,7 @@ def read_dependencies(root: Path) -> list[Dep]:
     pkg = root / "package.json"
     if pkg.exists():
         try:
-            data = json.loads(pkg.read_text())
+            data = json.loads(pkg.read_text(encoding="utf-8-sig"))
         except json.JSONDecodeError:
             data = {}
         for section in ("dependencies", "devDependencies", "optionalDependencies"):
@@ -70,7 +72,7 @@ def read_dependencies(root: Path) -> list[Dep]:
                     continue
                 deps.append(Dep("npm", name, "package.json"))
     for req in sorted(root.glob("requirements*.txt")):
-        for line in req.read_text(errors="ignore").splitlines():
+        for line in req.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.split("#", 1)[0].strip()
             if not line or line.startswith(("-", "git+", "http")) or "://" in line:
                 continue
@@ -80,7 +82,7 @@ def read_dependencies(root: Path) -> list[Dep]:
     pyproject = root / "pyproject.toml"
     if pyproject.exists():
         try:
-            data = tomllib.loads(pyproject.read_text())
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError:
             data = {}
         for spec in data.get("project", {}).get("dependencies", []):
@@ -134,6 +136,64 @@ class RegistryInfo:
     error: str = ""
 
 
+CACHE_TTL = 24 * 3600  # registry facts for real packages barely change in a day
+MISSING_TTL = 3600  # a missing name can be registered by anyone, so re-check it sooner
+
+
+class RegistryCache:
+    """On-disk cache of registry answers (~/.cache/percival/registry.json). Only lookups that succeeded are kept."""
+
+    def __init__(self, data: dict) -> None:
+        self.data = data
+        self.memory: dict[str, RegistryInfo] = {}  # failed lookups: used for this scan, never saved
+
+    @staticmethod
+    def path() -> Path:
+        base = os.environ.get("PERCIVAL_CACHE") or os.environ.get("XDG_CACHE_HOME")
+        return (Path(base) if base else Path.home() / ".cache") / "percival" / "registry.json"
+
+    @classmethod
+    def load(cls) -> "RegistryCache":
+        try:
+            return cls(json.loads(cls.path().read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return cls({})
+
+    def save(self) -> None:
+        try:
+            path = self.path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self.data), encoding="utf-8")
+        except OSError:
+            pass  # a cache that cannot be written only costs speed
+
+    def get(self, dep: "Dep") -> "RegistryInfo | None":
+        key = f"{dep.ecosystem}:{dep.name}"
+        if key in self.memory:
+            return self.memory[key]
+        entry = self.data.get(key)
+        if not entry:
+            return None
+        ttl = CACHE_TTL if entry["exists"] else MISSING_TTL
+        if time.time() - entry["at"] > ttl:
+            return None
+        created = datetime.fromisoformat(entry["created"]) if entry.get("created") else None
+        return RegistryInfo(entry["exists"], created, entry.get("downloads"))
+
+    def put(self, dep: "Dep", info: "RegistryInfo") -> None:
+        key = f"{dep.ecosystem}:{dep.name}"
+        if info.error:
+            self.data.pop(key, None)
+            self.memory[key] = info
+            return
+        self.data[key] = {
+            "exists": info.exists,
+            "created": info.created.isoformat() if info.created else None,
+            "downloads": info.weekly_downloads,
+            "at": time.time(),
+        }
+
+
 def _parse_time(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -181,18 +241,27 @@ def lookup(dep: Dep, client: httpx.Client) -> RegistryInfo:
         return RegistryInfo(True, error=str(exc))
 
 
-def scan_packages(root: Path, client: httpx.Client | None = None) -> list[Finding]:
+def scan_packages(root: Path, client: httpx.Client | None = None, use_cache: bool = True) -> list[Finding]:
     deps = read_dependencies(root)
     if not deps:
         return []
-    own_client = client is None
-    client = client or httpx.Client(timeout=10, headers={"User-Agent": "percivalhq-scanner"})
-    try:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            infos = list(pool.map(lambda d: lookup(d, client), deps))
-    finally:
-        if own_client:
-            client.close()
+    cache = RegistryCache.load() if use_cache else RegistryCache({})
+    todo = [d for d in deps if cache.get(d) is None]
+    if todo:
+        own_client = client is None
+        client = client or httpx.Client(
+            timeout=10, headers={"User-Agent": "percivalhq-scanner"}, limits=httpx.Limits(max_connections=32)
+        )
+        try:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                for dep, info in zip(todo, pool.map(lambda d: lookup(d, client), todo)):
+                    cache.put(dep, info)
+        finally:
+            if own_client:
+                client.close()
+        if use_cache:
+            cache.save()
+    infos = [cache.get(d) for d in deps]
 
     now = datetime.now(timezone.utc)
     findings: list[Finding] = []
