@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -24,25 +25,37 @@ def is_env_file(path: Path) -> bool:
 
 
 def iter_files(root: Path, include_build: bool = True):
-    """Yield project files worth scanning, skipping dependencies and VCS data."""
-    for path in root.rglob("*"):
-        rel = path.relative_to(root)
-        parts = rel.parts
-        if any(p in SKIP_DIRS for p in parts):
-            continue
-        if parts and parts[0] == ".next":
-            if not include_build or not rel.as_posix().startswith(".next/static"):
-                continue  # server bundles and caches are not shipped to the browser
-        if not path.is_file():
-            continue
-        if path.suffix not in SOURCE_EXTS and not is_env_file(path):
-            continue
-        try:
-            if path.stat().st_size > MAX_FILE_BYTES:
+    """Yield project files worth scanning, skipping dependencies and VCS data.
+
+    Uses os.walk and prunes skipped folders before descending, so node_modules and virtualenvs
+    (often 100k+ files) are never listed at all."""
+    root_str = str(root)
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        rel_dir = os.path.relpath(dirpath, root_str).replace(os.sep, "/")
+        rel_dir = "" if rel_dir == "." else rel_dir
+        keep = []
+        for d in dirnames:
+            if d in SKIP_DIRS:
                 continue
-        except OSError:
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            if rel == ".next" and not include_build:
+                continue
+            if rel.startswith(".next/") and not (rel == ".next/static" or rel.startswith(".next/static/")):
+                continue  # server bundles and caches are not shipped to the browser
+            keep.append(d)
+        dirnames[:] = keep
+        if rel_dir == ".next":
             continue
-        yield path
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.suffix not in SOURCE_EXTS and not is_env_file(path):
+                continue
+            try:
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            yield path
 
 
 def is_client_file(root: Path, path: Path) -> bool:

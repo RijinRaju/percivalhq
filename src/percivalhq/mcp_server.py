@@ -28,16 +28,21 @@ def _root(path: str | None) -> Path:
 
 
 @server.tool()
-async def scan(path: str | None = None, url: str | None = None, static_only: bool = False) -> dict:
-    """Scan the project for leaked keys, fake or typosquatted packages, and (in a Docker sandbox with fake
-    secrets) cross-user data leaks, unauthenticated endpoints, stack traces and secrets in responses.
+async def scan(path: str | None = None, url: str | None = None, static_only: bool = False,
+               mode: str = "auto") -> dict:
+    """Scan the project for leaked keys, fake or typosquatted packages, and (in a Docker sandbox, or on this machine when Docker is missing, with fake
+    secrets, or on this machine when Docker is missing) cross-user data leaks, unauthenticated endpoints, stack traces and secrets in responses.
 
     Args:
         path: project folder; defaults to the current working directory.
         url: an already running local app to probe instead of booting the sandbox.
         static_only: skip the sandbox and live probes (fast, no Docker needed).
+        mode: "auto" (Docker sandbox if Docker is running, otherwise start the app on this machine with fake
+            keys), "sandbox" or "local".
     """
-    result = await asyncio.to_thread(run_scan, _root(path), url, not static_only)
+    if mode not in ("auto", "sandbox", "local"):
+        return {"error": "mode must be auto, sandbox or local"}
+    result = await asyncio.to_thread(run_scan, _root(path), url, not static_only, runner=mode)
     return {"summary": result.summary(), "findings": [f.to_dict() for f in result.findings]}
 
 
