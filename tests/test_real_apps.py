@@ -167,3 +167,41 @@ def test_python_venv_search_stops_at_the_repository(tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     assert _python_venv_bin(repo) is None
+
+
+def _code_rules(tmp_path, source):
+    from percivalhq.checks.code_patterns import scan_code
+
+    _write(tmp_path, "server.js", source)
+    return {f.rule for f in scan_code(tmp_path)}
+
+
+def test_escaped_reflection_and_allowlisted_fetch_are_not_reported(tmp_path):
+    """False positives the fix loop hit: the agent's correct fixes were reported as new findings."""
+    rules = _code_rules(tmp_path, """
+const PREVIEW_HOSTS = new Set(["example.com"]);
+app.get("/search", (req, res) => {
+  res.send(`<h2>Results for ${escapeHtml(req.query.q || "")}</h2>`);
+});
+app.get("/api/preview", async (req, res) => {
+  const url = new URL(String(req.query.url));
+  if (url.protocol !== "https:" || !PREVIEW_HOSTS.has(url.hostname)) return res.status(400).end();
+  const r = await fetch(url);
+  res.json({ preview: await r.text() });
+});
+""")
+    assert "code.xss-reflected" not in rules and "code.ssrf" not in rules
+
+
+def test_unescaped_reflection_and_unchecked_fetch_are_still_reported(tmp_path):
+    rules = _code_rules(tmp_path, """
+app.get("/search", (req, res) => {
+  res.send(`<h2>${escapeHtml(req.query.a)} and ${req.query.q}</h2>`);
+});
+app.get("/api/preview", async (req, res) => {
+  const url = req.query.url;
+  const r = await fetch(url);
+  res.json({ preview: await r.text() });
+});
+""")
+    assert {"code.xss-reflected", "code.ssrf"} <= rules
