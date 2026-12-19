@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from percivalhq import __version__
@@ -40,18 +41,39 @@ def cmd_scan(args: argparse.Namespace) -> int:
     from percivalhq.scanner import run_scan
 
     log = (lambda *_: None) if args.json else (lambda msg: print(_c(DIM, f"· {msg}"), file=sys.stderr))
-    result = run_scan(Path(args.path), url=args.url, live=not args.static_only, offline=args.offline, log=log)
+    shown: set[str] = set()
+    started = time.monotonic()
+
+    def show_static(findings: list[Finding]) -> None:
+        # Static results print right away; the attack scan keeps running after this.
+        if args.json or args.static_only:
+            return
+        print()
+        print(_c(BOLD, f"Static checks ({time.monotonic() - started:.1f}s): {len(findings)} findings"))
+        print()
+        for f in findings:
+            print_finding(f)
+            shown.add(f.id)
+
+    result = run_scan(Path(args.path), url=args.url, live=not args.static_only, offline=args.offline, log=log,
+                      runner=args.mode, on_static=show_static)
     if args.json:
         print(json.dumps({"summary": result.summary(), "findings": [f.to_dict() for f in result.findings]}, indent=2))
     else:
-        print()
+        live_findings = [f for f in result.findings if f.id not in shown]
+        if result.live not in ("skipped", "limit") or not shown:
+            print()
+            if shown:
+                print(_c(BOLD, f"Attack scan: {len(live_findings)} findings"))
+                print()
+            for f in live_findings:
+                print_finding(f)
         if not result.findings:
             print(_c(BOLD, "No issues found by the checks that ran."))
-        for f in result.findings:
-            print_finding(f)
         counts = result.summary()["by_severity"]
         line = ", ".join(f"{counts[s]} {s}" for s in reversed(SEVERITIES) if counts.get(s))
-        print(_c(BOLD, f"{len(result.findings)} findings" + (f" ({line})" if line else "")))
+        print(_c(BOLD, f"{len(result.findings)} findings in {time.monotonic() - started:.0f}s"
+                 + (f" ({line})" if line else "")))
         for note in result.notes:
             print(_c(DIM, f"note: {note}"))
         if result.findings:
@@ -160,6 +182,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("path", nargs="?", default=".")
     scan.add_argument("--url", help="probe an app you already run (e.g. http://127.0.0.1:3000) instead of booting the sandbox")
     scan.add_argument("--static-only", action="store_true", help="skip the sandbox and live probes")
+    scan.add_argument("--mode", choices=["auto", "sandbox", "local"], default="auto",
+                      help="where the app runs for the attack scan: auto (Docker sandbox if Docker is running, "
+                           "otherwise on this machine with fake keys), sandbox, or local")
     scan.add_argument("--offline", action="store_true", help="skip the npm/PyPI package lookups")
     scan.add_argument("--json", action="store_true", help="machine-readable output")
     scan.add_argument("--fail-on", choices=SEVERITIES, default="high", help="exit 1 at or above this severity (default: high)")
