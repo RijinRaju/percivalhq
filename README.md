@@ -53,7 +53,7 @@ are cached for a day.
 `examples/vulnerable-shop` is a small Express app with every one of these holes planted (Node 22.13+):
 
 ```bash
-cd examples/vulnerable-shop && npm install
+cd examples/vulnerable-shop && npm install && node make-percival-toml.js
 uvx percivalhq scan . --mode local
 ```
 

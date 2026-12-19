@@ -4,6 +4,7 @@ A deliberately insecure Express app for testing Percival. **Never deploy it.**
 
 ```bash
 npm install
+node make-percival-toml.js   # writes the two test users
 npm start                          # http://127.0.0.1:3000 (Node 22.13+)
 uvx percivalhq scan . --mode local # or: uvx percivalhq scan . --url http://127.0.0.1:3000
 ```
