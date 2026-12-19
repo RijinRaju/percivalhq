@@ -42,13 +42,23 @@ class LocalApp:
         return self.log_path.read_text(encoding="utf-8", errors="replace")[-limit:]
 
 
+def local_host(stack: Stack) -> str:
+    """Loopback name the app binds to and the probes use.
+
+    Next.js dev proxies requests internally to `localhost`. Bound to 127.0.0.1, that proxy fails on machines where
+    localhost resolves to ::1 first (Windows), every page hangs with "Failed to proxy ... socket hang up", and the
+    app never answers. Binding Next.js to `localhost` keeps it on loopback and lets the proxy reach it.
+    """
+    return "localhost" if stack.framework == "next" else "127.0.0.1"
+
+
 def local_command(stack: Stack, config: Config, port: int) -> str:
     """The start command, bound to 127.0.0.1 on the given port."""
     if config.start:
         return config.start
     cmd = stack.start_cmd
     if stack.framework == "next":
-        return cmd.replace("-- -H 0.0.0.0", f"-- -p {port} -H 127.0.0.1")
+        return cmd.replace("-- -H 0.0.0.0", f"-- -p {port} -H {local_host(stack)}")
     if stack.framework == "vite":
         return cmd.replace("-- --host 0.0.0.0", f"-- --port {port} --strictPort --host 127.0.0.1")
     if stack.framework in ("fastapi", "flask"):
@@ -77,7 +87,8 @@ def app_environment(root: Path, stack: Stack, env: dict[str, str], port: int) ->
         if k.upper() in KEEP_INHERITED or not SECRET_HINT_RE.search(k.upper())
     }
     base.update(env)
-    base.update({"PORT": str(port), "HOST": "127.0.0.1", "HOSTNAME": "127.0.0.1", "BROWSER": "none",
+    host = local_host(stack)
+    base.update({"PORT": str(port), "HOST": host, "HOSTNAME": host, "BROWSER": "none",
                  "NEXT_TELEMETRY_DISABLED": "1", "PYTHONUNBUFFERED": "1"})
     base.setdefault("NODE_ENV", "development")
     if stack.kind == "python":
@@ -137,7 +148,7 @@ def run_locally(root: Path, config: Config, log=print):
         command, shell=True, cwd=root, env=app_environment(root, stack, env, port),
         stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **kwargs,
     )
-    app = LocalApp(url=f"http://127.0.0.1:{port}", process=process, canaries=canaries, log_path=log_path)
+    app = LocalApp(url=f"http://{local_host(stack)}:{port}", process=process, canaries=canaries, log_path=log_path)
     try:
         _wait_until_up(app, config.boot_timeout, log)
         yield app
