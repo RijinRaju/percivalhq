@@ -89,7 +89,7 @@ def test_forced_sandbox_without_docker_says_so(tmp_path, monkeypatch):
 def test_local_command_binds_loopback():
     cfg = Config()
     assert local_command(Stack("node", "next", "npm run dev -- -H 0.0.0.0", "npm ci", 3000), cfg, 4100) == \
-        "npm run dev -- -p 4100 -H 127.0.0.1"
+        "npm run dev -- -p 4100 -H localhost"
     assert local_command(Stack("node", "vite", "npm run dev -- --host 0.0.0.0", "npm ci", 5173), cfg, 4100) == \
         "npm run dev -- --port 4100 --strictPort --host 127.0.0.1"
     assert local_command(Stack("python", "fastapi", "uvicorn main:app --host 0.0.0.0 --port 8000", "", 8000), cfg,
@@ -167,3 +167,11 @@ def test_sandbox_reuses_installed_dependencies(tmp_path, capsys):
     images = subprocess.run(["docker", "images", "-q", "--filter", label], capture_output=True, text=True)
     assert len(set(images.stdout.split())) == 1  # the outdated dependency image was removed
     subprocess.run(["docker", "rmi", "-f", *set(images.stdout.split())], capture_output=True)
+
+
+def test_srv_connection_string_canary_has_no_port():
+    from percivalhq.sandbox import canary_value
+
+    fake = canary_value("MONGODB_URL", "mongodb+srv://" + "u:p@cluster0.example.net/app")
+    assert fake.startswith("mongodb+srv://prcv_") and ":5432" not in fake and fake.count(".") >= 2
+    assert ":5432/" in canary_value("DATABASE_URL", "postgres" + "://u:p@db.example.com/app")

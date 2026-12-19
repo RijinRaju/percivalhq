@@ -62,6 +62,8 @@ def canary_value(name: str, original: str) -> str:
             return f"{fake}{token}"
     if re.match(r"^[a-z][a-z0-9+.-]*://", original):  # connection strings and URLs
         scheme = original.split("://", 1)[0]
+        if scheme.endswith("+srv"):  # SRV URIs take no port and need a host with at least three labels
+            return f"{scheme}://{token}:{token}@{token}.db.invalid/{token}"
         return f"{scheme}://{token}:{token}@{token}.invalid:5432/{token}"
     return token
 

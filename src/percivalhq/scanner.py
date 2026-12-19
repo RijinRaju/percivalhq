@@ -78,10 +78,13 @@ def run_scan(
         on_static(sort_findings([f for f in findings if f.check in wanted]))
 
     mode = "skipped"
+    quota_note = ""
     if live and wanted & LIVE_CHECKS and metered:
         allowed, _plan, message = licensing.check_attack_scan_allowed(root)
-        if message:
+        if message and not allowed:
             notes.append(message)
+        elif message:
+            quota_note = message  # shown only if the attack scan really runs and is counted
         if not allowed:
             live = False
             mode = "limit"
@@ -119,6 +122,8 @@ def run_scan(
 
     if metered and mode in ("sandbox", "local", "url"):
         licensing.record_attack_scan()
+        if quota_note:
+            notes.append(quota_note)
 
     findings = [f for f in findings if f.check in wanted]
     findings = sort_findings(list({f.id: f for f in findings}.values()))
