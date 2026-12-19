@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +26,26 @@ LIVE_CHECKS = {"idor", "exposure", "errors", "canary", "injection", "headers", "
 NETWORK_CHECKS = {"packages", "cves"}  # static checks that ask public registries (names and versions only)
 
 
+AUTH_ENV_RE = re.compile(r"JWT|SESSION|AUTH|SUPABASE|CLERK|FIREBASE|SIGN|COOKIE|SECRET_KEY|APP_SECRET", re.I)
+
+
+def _login_note(prober: Prober, canaries: dict[str, str]) -> str:
+    """Explain why the IDOR check could not run when the test users could not read their own objects."""
+    if not prober.login_failures:
+        return ""
+    shown = "; ".join(f"{u} {p} ({st})" for u, p, st in prober.login_failures[:4])
+    note = (f"The cross-user (IDOR) check did not run, because the test users could not read their own objects: "
+            f"{shown}. ")
+    auth = sorted(n for n in canaries if AUTH_ENV_RE.search(n))
+    if auth:
+        note += (f"The app ran with fake values for {', '.join(auth[:4])}, so it rejects sessions made with your "
+                 "real secret. Use a dev-only secret and list it in percival.toml: [app] keep_env = "
+                 f"[\"{auth[0]}\"], or run the app yourself and scan with --url.")
+    else:
+        note += "Log in again and refresh the tokens or cookies in percival.toml."
+    return note
+
+
 def _with_openapi(url: str, routes: list[str], params: dict[str, list[str]], log) -> tuple[list[str], dict]:
     """Add the routes the running app declares in its OpenAPI schema (exact paths, with router prefixes)."""
     api_routes, api_params = routes_from_openapi(url)
@@ -42,6 +63,7 @@ class ScanResult:
     findings: list[Finding]
     notes: list[str] = field(default_factory=list)
     live: str = "skipped"  # skipped | sandbox | local | url | failed | limit
+    unverified: set[str] = field(default_factory=set)  # live checks that could not run (e.g. test logins failed)
 
     def summary(self) -> dict:
         counts: dict[str, int] = {}
@@ -74,6 +96,7 @@ def run_scan(
     wanted = checks or (STATIC_CHECKS | LIVE_CHECKS)
     findings: list[Finding] = []
     notes: list[str] = []
+    unverified: set[str] = set()
     apps = nested_apps(root)
     if apps:
         notes.append(
@@ -126,7 +149,12 @@ def run_scan(
             log(f"probing {target} ({len(routes)} routes found)")
             host = urlsplit(target).hostname or ""
             local_target = host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
-            findings += Prober(target, config, callback_host="127.0.0.1" if local_target else None).run(routes, params)
+            prober = Prober(target, config, callback_host="127.0.0.1" if local_target else None)
+            findings += prober.run(routes, params)
+            login_note = _login_note(prober, {})
+            if login_note:
+                notes.append(login_note)
+                unverified.add("idor")
             if not local_target:
                 notes.append("The SSRF check needs the app on this machine, so it did not run against a remote URL.")
             mode = "url"
@@ -151,15 +179,20 @@ def run_scan(
                         with starter(root, config, log=log) as app:
                             routes, params = _with_openapi(app.url, routes, params, log)
                             log(f"probing {app.url} ({len(routes)} routes found)")
-                            findings += Prober(app.url, config, canaries=app.canaries,
-                                               callback_host=app.callback_host).run(routes, params)
+                            prober = Prober(app.url, config, canaries=app.canaries,
+                                            callback_host=app.callback_host)
+                            findings += prober.run(routes, params)
                             db_note = database_note(app.canaries)
+                            login_note = _login_note(prober, app.canaries)
                     except SandboxError as exc:
                         errors.append(f"{'Docker sandbox' if mode_name == 'sandbox' else 'On this machine'}: {exc}")
                         continue
                     mode = mode_name
                     if db_note:
                         notes.append(db_note)
+                    if login_note:
+                        notes.append(login_note)
+                        unverified.add("idor")
                     if mode_name == "local":
                         notes.append(("The Docker sandbox failed, so " if errors else "Ran without Docker: ")
                                      + "the app ran on this machine with fake keys instead of in an isolated "
@@ -182,7 +215,7 @@ def run_scan(
     findings = sort_findings(list({f.id: f for f in findings}.values()))
     if save:
         save_scan(root, findings, {"version": __version__, "live": mode, "url": url or config.url})
-    return ScanResult(findings, notes, mode)
+    return ScanResult(findings, notes, mode, unverified)
 
 
 def run_retest(path: Path, finding_id: str | None = None, url: str | None = None, log=lambda *_: None) -> dict:
@@ -211,12 +244,14 @@ def run_retest(path: Path, finding_id: str | None = None, url: str | None = None
     kept = [f for f in previous["findings"] if f.check not in checks]
     if needs_live and result.live in ("skipped", "failed"):
         kept += [f for f in previous["findings"] if f.check in checks & LIVE_CHECKS]
+    else:  # a check that could not run proves nothing: keep its old findings open
+        kept += [f for f in previous["findings"] if f.check in checks & result.unverified]
     save_scan(root, sort_findings(kept + result.findings), previous["meta"])
     still = {f.id for f in result.findings}
     if needs_live and result.live in ("skipped", "failed"):
         unverified = [f.id for f in old if f.check in LIVE_CHECKS]
     else:
-        unverified = []
+        unverified = [f.id for f in old if f.check in result.unverified]
     return {
         "fixed": [f.id for f in old if f.id not in still and f.id not in unverified],
         "still_open": [f.to_dict() for f in result.findings if f.id in {o.id for o in old}],

@@ -74,6 +74,9 @@ class Prober:
         self.callback_host = callback_host  # where the app can reach Percival's SSRF listener; None = skip
         self.cookies_seen: dict[str, tuple[str, str]] = {}  # cookie name -> (Set-Cookie header, url)
         self.responses: dict[str, httpx.Response] = {}  # first response per path, for header checks
+        # Test users whose own objects did not load: the IDOR check could not run for them (expired token,
+        # or the app runs with a fake JWT secret and rejects tokens signed with the real one).
+        self.login_failures: list[tuple[str, str, str]] = []  # (user, path, status)
 
     def _add(self, finding: Finding) -> None:
         with self._lock:
@@ -154,6 +157,9 @@ class Prober:
     def _idor_one(self, owner: TestUser, path: str) -> None:
         own = self.get(path, owner.headers)
         if own is None or not _looks_like_data(own):
+            with self._lock:
+                self.login_failures.append(
+                    (owner.name, path, "no answer" if own is None else f"HTTP {own.status_code}"))
             return
         anon = self.get(path)
         if anon is not None and _looks_like_data(anon) and _similar(anon.text, own.text) > 0.9:
