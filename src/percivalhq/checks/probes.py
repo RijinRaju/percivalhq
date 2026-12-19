@@ -1,9 +1,10 @@
-"""Live probes against the running app. Read-only: every request is a GET.
+"""Live probes against the running app. Non-destructive: only GET, HEAD and OPTIONS requests are sent.
 
 - idor: request each test user's objects with another user's session, and with no session.
 - exposure: discovered API routes that answer data to an anonymous request.
 - errors: stack traces returned to the client.
 - canary: canary env values (fake secrets planted in the sandbox) echoed back in any response.
+- injection, headers, cors, cookies, jwt: see attacks.py.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ def _looks_like_data(resp: httpx.Response) -> bool:
 
 class Prober:
     def __init__(self, base_url: str, config: Config, canaries: dict[str, str] | None = None,
-                 client: httpx.Client | None = None) -> None:
+                 client: httpx.Client | None = None, callback_host: str | None = None) -> None:
         self.base = base_url.rstrip("/")
         self.config = config
         self.canaries = canaries or {}
@@ -70,20 +71,35 @@ class Prober:
         self.findings: list[Finding] = []
         self._canary_hits: set[str] = set()
         self._lock = threading.Lock()
+        self.callback_host = callback_host  # where the app can reach Percival's SSRF listener; None = skip
+        self.cookies_seen: dict[str, tuple[str, str]] = {}  # cookie name -> (Set-Cookie header, url)
+        self.responses: dict[str, httpx.Response] = {}  # first response per path, for header checks
 
     def _add(self, finding: Finding) -> None:
         with self._lock:
             self.findings.append(finding)
 
     def get(self, path: str, headers: dict[str, str] | None = None) -> httpx.Response | None:
+        return self.request("GET", path, headers)
+
+    def request(self, method: str, path: str, headers: dict[str, str] | None = None,
+                track_errors: bool = True) -> httpx.Response | None:
+        if method not in ("GET", "HEAD", "OPTIONS"):
+            raise ValueError("probes never send state-changing requests")
         url = path if path.startswith("http") else f"{self.base}{path}"
         try:
-            resp = self.client.get(url, headers=headers or {})
-        except httpx.HTTPError:
+            resp = self.client.request(method, url, headers=headers or {})
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             return None
         with self._lock:
             self._check_canaries(url, resp)
-            self._check_stack_trace(url, resp)
+            if track_errors:
+                self._check_stack_trace(url, resp)
+            for raw in resp.headers.get_list("set-cookie"):
+                name = raw.split("=", 1)[0].strip()
+                self.cookies_seen.setdefault(name, (raw, url))
+            if method == "GET":
+                self.responses.setdefault(url.split("?")[0], resp)
         return resp
 
     # --- canary ---------------------------------------------------------
@@ -210,10 +226,20 @@ class Prober:
             for bad in ERROR_PROBE_VALUES:
                 self.get(re.sub(r"\{\w+\}", bad, route))
 
-    def run(self, routes: list[str]) -> list[Finding]:
-        """Run every probe. Requests go out in parallel; each task is independent and read-only."""
-        tasks = self.idor_tasks() + self.route_tasks(routes + self.config.extra_routes) + [(self.get, "/")]
+    def run(self, routes: list[str], params: dict[str, list[str]] | None = None) -> list[Finding]:
+        """Run every probe. Requests go out in parallel; each task is independent and non-destructive."""
+        from percivalhq.checks.attacks import WebAttacks
+
+        all_routes = list(dict.fromkeys(routes + self.config.extra_routes))
+        attacks = WebAttacks(self, all_routes, params or {})
+        with attacks.listener():
+            tasks = (self.idor_tasks() + self.route_tasks(all_routes) + [(self.get, "/")]
+                     + attacks.tasks())
+            self._run_tasks(tasks)
+            self._run_tasks(attacks.late_tasks())  # these read responses and cookies collected above
+        return self.findings
+
+    def _run_tasks(self, tasks: list) -> None:
         with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
             for future in [pool.submit(fn, *args) for fn, *args in tasks]:
                 future.result()
-        return self.findings

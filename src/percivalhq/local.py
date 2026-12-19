@@ -34,6 +34,7 @@ class LocalApp:
     url: str
     process: subprocess.Popen
     canaries: dict[str, str] = field(default_factory=dict)
+    callback_host: str = "127.0.0.1"
     log_path: Path | None = None
 
     def logs(self, limit: int = 4000) -> str:
