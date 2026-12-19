@@ -20,6 +20,16 @@ Windsurf and others) makes the change over MCP.
 | Open endpoints | API routes that return data with no login | a running app (started for you) |
 | Error leaks | stack traces and database errors sent to the browser | a running app (started for you) |
 | Secret echo | the server returns one of your secrets in a response | started for you (not `--url`) |
+| Private key files | `.pem`, `.key`, SSH keys, `.p12`/`.pfx`/`.jks` keystores and cloud service-account JSON holding a private key, when committed to git, served from `public/`, or missing from `.gitignore` | nothing |
+| Known CVEs | the exact dependency versions in your lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, pinned requirements) checked against GitHub / OSV advisories, with the version to upgrade to. Dev-only and indirect packages are rated lower | internet (names and versions only) |
+| Risky code | SQL built from strings, Mongo filters from raw request objects, `dangerouslySetInnerHTML` / `v-html`, HTML built from request input, `fetch(userUrl)`, shell commands with input, CORS `origin: true` with credentials, no CSRF protection on cookie sessions, `jwt.decode` without verify, `alg: none`, guessable JWT / session secrets, MD5/SHA password hashes | nothing |
+| Injection | SQL injection (database errors, and `OR 1=1` vs `AND 1=2` changing results), NoSQL operator injection (`?email[$ne]=`), reflected XSS, SSRF (the app fetching a URL Percival gives it), open redirects | a running app (started for you) |
+| Headers and CORS | missing CSP / X-Frame-Options / nosniff / Referrer-Policy / HSTS, version banners, CORS that reflects any origin or `null` with credentials | a running app (started for you) |
+| Sessions and JWT | session cookies without HttpOnly / SameSite / Secure, guessable session values, JWTs signed with a common secret, servers that accept `alg: none` or a broken signature | a running app; the JWT forgery test uses your test users' tokens |
+
+The injection probes put harmless marker values into the query parameters and path segments each route
+reads (found in your code). They never send POST, PUT or DELETE, never send destructive SQL, and never
+send query-widening payloads (`OR 1=1`, `$ne`) to routes whose names suggest they change data.
 
 ### Where your app runs during the attack scan
 
@@ -31,12 +41,21 @@ Static results print within a few seconds. Then Percival starts your app and att
   only copy your code and start it; they reinstall only when a manifest or lockfile changes.
 - **No Docker:** Percival starts your app the normal way (`npm run dev`, `uvicorn` …) on `127.0.0.1` with
   the same fake keys, and removes secret-looking variables inherited from your shell. Your dependencies
-  must already be installed. This is not isolated like the container, but the probes only send read-only
-  GET requests and the app is stopped afterwards.
+  must already be installed. This is not isolated like the container, but the probes only send GET, HEAD
+  and OPTIONS requests and the app is stopped afterwards.
 - **An app you already run, or a preview deploy:** `uvx percivalhq scan --url http://127.0.0.1:3000`
 
 Pick one yourself with `--mode sandbox` or `--mode local`. Probes run in parallel, and npm/PyPI answers
 are cached for a day.
+
+## Try it on the demo app
+
+`examples/vulnerable-shop` is a small Express app with every one of these holes planted (Node 22.13+):
+
+```bash
+cd examples/vulnerable-shop && npm install
+uvx percivalhq scan . --mode local
+```
 
 ## Fix it with your coding agent
 
@@ -113,6 +132,6 @@ Results are saved in `.percival/last-scan.json` (git-ignored automatically).
 
 ## What it sends over the network
 
-Only the names of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and `pypi.org`. Use
-`--offline` to skip that. Paid plans also check the licence key with `api.polar.sh`, sending only the
+Only the names and installed versions of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and
+`pypi.org`. Use `--offline` to skip that. Paid plans also check the licence key with `api.polar.sh`, sending only the
 key and a project hash. There is no telemetry.

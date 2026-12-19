@@ -30,9 +30,11 @@ def _root(path: str | None) -> Path:
 @server.tool()
 async def scan(path: str | None = None, url: str | None = None, static_only: bool = False,
                mode: str = "auto") -> dict:
-    """Scan the project for leaked keys, fake or typosquatted packages, and, with the app running on fake
-    secrets (Docker sandbox, or this machine when Docker is missing), cross-user data leaks, unauthenticated
-    endpoints, stack traces and secrets in responses.
+    """Scan the project. Static: leaked keys, private key files, fake or typosquatted packages, known CVEs in
+    dependencies, and code patterns for SQL/NoSQL injection, XSS, SSRF, CSRF, CORS, sessions and JWT. Live, with
+    the app running on fake secrets (Docker sandbox, or this machine when Docker is missing): SQL/NoSQL
+    injection, reflected XSS, SSRF, open redirects, CORS, security headers, session cookies, JWT forgery,
+    cross-user data leaks, unauthenticated endpoints, stack traces and secrets in responses.
 
     Args:
         path: project folder; defaults to the current working directory.

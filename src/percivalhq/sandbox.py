@@ -140,6 +140,7 @@ class Sandbox:
     url: str
     container: str
     canaries: dict[str, str] = field(default_factory=dict)
+    callback_host: str = "host.docker.internal"  # how the container reaches Percival's SSRF listener
 
     def logs(self, tail: int = 60) -> str:
         proc = _docker("logs", "--tail", str(tail), self.container, check=False)
@@ -261,6 +262,7 @@ def boot(root: Path, config: Config, log=print):
             "create", "--name", name,
             "--label", "percivalhq=1",
             "-p", f"127.0.0.1:{host_port}:{port}",
+            "--add-host", "host.docker.internal:host-gateway",
             "--env-file", str(env_file),
             *SANDBOX_FLAGS,
             "-w", "/app", run_image, "sh", "-c", command,

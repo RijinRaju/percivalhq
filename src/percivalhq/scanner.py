@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from percivalhq import __version__
+from percivalhq.checks.code_patterns import scan_code
+from percivalhq.checks.cves import scan_cves
+from percivalhq.checks.keyfiles import scan_key_files
 from percivalhq.checks.leaked_keys import scan_leaked_keys
 from percivalhq.checks.packages import scan_packages
 from percivalhq.checks.probes import Prober
 from percivalhq import licensing
 from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
-from percivalhq.project import discover_routes, load_config, nested_apps
+from percivalhq.project import discover_params, discover_routes, load_config, nested_apps
 from percivalhq.local import run_locally
 from percivalhq.sandbox import SandboxError, boot, docker_available
 
-STATIC_CHECKS = {"secrets", "packages"}
-LIVE_CHECKS = {"idor", "exposure", "errors", "canary"}
+STATIC_CHECKS = {"secrets", "packages", "cves", "keyfiles", "code"}
+LIVE_CHECKS = {"idor", "exposure", "errors", "canary", "injection", "headers", "cors", "cookies", "jwt"}
+NETWORK_CHECKS = {"packages", "cves"}  # static checks that ask public registries (names and versions only)
 
 
 @dataclass
@@ -67,12 +73,23 @@ def run_scan(
     if "secrets" in wanted:
         log("checking for leaked keys")
         findings += scan_leaked_keys(root)
-    if "packages" in wanted:
-        if offline:
-            notes.append("Package check skipped (--offline).")
-        else:
-            log("checking dependencies against npm and PyPI")
-            findings += scan_packages(root)
+    if "keyfiles" in wanted:
+        findings += scan_key_files(root)
+    if "code" in wanted:
+        log("checking code for injection, XSS, SSRF, CSRF, CORS, session and JWT mistakes")
+        findings += scan_code(root)
+    if offline and wanted & NETWORK_CHECKS:
+        notes.append("Package and known-vulnerability (CVE) checks skipped (--offline).")
+    elif wanted & NETWORK_CHECKS:
+        log("checking dependencies against npm and PyPI (fake packages and known CVEs)")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = []
+            if "packages" in wanted:
+                jobs.append(pool.submit(scan_packages, root))
+            if "cves" in wanted:
+                jobs.append(pool.submit(scan_cves, root))
+            for job in jobs:
+                findings += job.result()
 
     if on_static is not None:
         on_static(sort_findings([f for f in findings if f.check in wanted]))
@@ -91,9 +108,14 @@ def run_scan(
     if live and wanted & LIVE_CHECKS:
         target = url or config.url
         routes = discover_routes(root)
+        params = discover_params(root)
         if target:
             log(f"probing {target} ({len(routes)} routes found)")
-            findings += Prober(target, config).run(routes)
+            host = urlsplit(target).hostname or ""
+            local_target = host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+            findings += Prober(target, config, callback_host="127.0.0.1" if local_target else None).run(routes, params)
+            if not local_target:
+                notes.append("The SSRF check needs the app on this machine, so it did not run against a remote URL.")
             mode = "url"
             notes.append("Probed an app you started yourself, so the canary-secret check did not run.")
         else:
@@ -109,7 +131,8 @@ def run_scan(
                 try:
                     with starter(root, config, log=log) as app:
                         log(f"probing {app.url} ({len(routes)} routes found)")
-                        findings += Prober(app.url, config, canaries=app.canaries).run(routes)
+                        findings += Prober(app.url, config, canaries=app.canaries,
+                                           callback_host=app.callback_host).run(routes, params)
                     mode = mode_name
                     if not use_docker:
                         notes.append("Ran without Docker: the app ran on this machine with fake keys instead of in an "

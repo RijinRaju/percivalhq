@@ -1,0 +1,14 @@
+# Test users for the demo. The tokens are signed with the demo's guessable secret ("secret").
+[app]
+start = "npm start"
+port = 3000
+
+[[users]]
+name = "alice"
+bearer = "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiYWxpY2UifQ.1yL7CdPixBOfokFLE906dBDs39DCwz7cycRZJk8c5M0"
+owns = ["/api/notes/1"]
+
+[[users]]
+name = "bob"
+bearer = "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJzdWIiOiAiYm9iIn0.-yYXlm17JdhbNtGPggi3xPIusgptF7mz4mOa81WXLU8"
+owns = ["/api/notes/2"]

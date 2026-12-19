@@ -158,7 +158,7 @@ def _guess_app_module(root: Path) -> str:
 # --- route discovery -------------------------------------------------------
 
 _EXPRESS_RE = re.compile(r"\b(?:app|router|server|api)\.(get|post|put|patch|delete)\(\s*['\"`](/[^'\"`]*)")
-_FASTAPI_RE = re.compile(r"@\w+\.(get|post|put|patch|delete|api_route)\(\s*['\"](/[^'\"]*)")
+_FASTAPI_RE = re.compile(r"@\w+\.(get|post|put|patch|delete|api_route|route)\(\s*['\"](/[^'\"]*)['\"]([^)]*)\)?")
 
 
 def discover_routes(root: Path) -> list[str]:
@@ -186,10 +186,113 @@ def discover_routes(root: Path) -> list[str]:
             continue
         text = f.read_text(encoding="utf-8", errors="ignore")
         pattern = _FASTAPI_RE if f.suffix == ".py" else _EXPRESS_RE
-        for method, path in pattern.findall(text):
-            if method in ("get", "api_route"):
-                routes.add(re.sub(r":(\w+)", r"{\1}", path))
+        for found in pattern.findall(text):
+            method, path = found[0], found[1]
+            rest = found[2] if len(found) > 2 else ""
+            if method == "route" and "methods" in rest and "GET" not in rest:
+                continue
+            if method in ("get", "api_route", "route"):
+                routes.add(_flask_path(re.sub(r":(\w+)", r"{\1}", path)))
     return sorted(r for r in routes if r)
+
+
+def _flask_path(path: str) -> str:
+    return re.sub(r"<(?:\w+:)?(\w+)>", r"{\1}", path)  # Flask <int:id> -> {id}
+
+
+# --- query parameter discovery ---------------------------------------------
+
+_JS_PARAM_RES = [
+    re.compile(r"\b(?:req|request|ctx\.request|c\.req)\.query\.(\w+)"),
+    re.compile(r"\b(?:req|request|ctx\.request)\.query\[\s*['\"](\w+)['\"]"),
+    re.compile(r"\bsearchParams\.get\(\s*['\"](\w+)['\"]"),
+    re.compile(r"\bc\.req\.query\(\s*['\"](\w+)['\"]"),
+    re.compile(r"\bquery\.get\(\s*['\"](\w+)['\"]"),
+]
+_JS_DESTRUCTURE_RE = re.compile(r"(?:const|let|var)\s*\{([^}]+)\}\s*=\s*(?:req|request)\.query\b")
+_PY_PARAM_RES = [
+    re.compile(r"\brequest\.(?:args|GET|query_params)\.get\(\s*['\"](\w+)['\"]"),
+    re.compile(r"\brequest\.(?:args|GET|query_params)\[\s*['\"](\w+)['\"]"),
+]
+_PY_SIGNATURE_RE = re.compile(r"(?:async\s+)?def\s+\w+\(([^)]*)\)", re.S)
+_PY_SKIP_ARGS = {"self", "request", "req", "db", "session", "response", "background_tasks", "user", "current_user"}
+# Calls like fetch(`/api/search?q=${...}`) in front-end code name the parameters an API reads.
+_CLIENT_QUERY_RE = re.compile(r"(/api/[\w\-/]*)\?([^'\"`\s]+)")
+
+
+def _js_params(text: str) -> set[str]:
+    names: set[str] = set()
+    for rx in _JS_PARAM_RES:
+        names.update(rx.findall(text))
+    for group in _JS_DESTRUCTURE_RE.findall(text):
+        for part in group.split(","):
+            name = part.split(":")[0].split("=")[0].strip()
+            if re.fullmatch(r"\w+", name):
+                names.add(name)
+    return names
+
+
+def _py_params(text: str, path: str) -> set[str]:
+    names: set[str] = set()
+    for rx in _PY_PARAM_RES:
+        names.update(rx.findall(text))
+    sig = _PY_SIGNATURE_RE.search(text)
+    if sig:  # FastAPI: plain function arguments that are not path parameters are query parameters
+        path_params = set(re.findall(r"\{(\w+)", path))
+        for arg in sig.group(1).split(","):
+            name = arg.split(":")[0].split("=")[0].strip().lstrip("*")
+            if not re.fullmatch(r"[a-z_]\w*", name) or name in path_params or name in _PY_SKIP_ARGS:
+                continue
+            if "Depends(" in arg or "Request" in arg or "Session" in arg or "Body(" in arg or "BaseModel" in arg:
+                continue
+            ann = arg.split(":", 1)[1] if ":" in arg else ""
+            if ann and not re.search(r"\b(str|int|float|bool|Optional|Query|None|list)\b", ann):
+                continue  # a pydantic model or another dependency, not a query parameter
+            names.add(name)
+    return names
+
+
+def discover_params(root: Path) -> dict[str, list[str]]:
+    """Map each GET route to the query parameter names its handler reads (best effort)."""
+    found: dict[str, set[str]] = {}
+
+    def add(route: str, names: set[str]) -> None:
+        if route and names:
+            found.setdefault(route, set()).update(n for n in names if len(n) < 40)
+
+    for base in ("app", "src/app"):
+        app_dir = root / base
+        if app_dir.is_dir():
+            for f in app_dir.rglob("route.*"):
+                if any(p in SKIP_DIRS for p in f.parts):
+                    continue
+                add(_next_path(f.parent.relative_to(app_dir).as_posix()),
+                    _js_params(f.read_text(encoding="utf-8", errors="ignore")))
+    for base in ("pages/api", "src/pages/api"):
+        api_dir = root / base
+        if api_dir.is_dir():
+            for f in api_dir.rglob("*.[jt]s*"):
+                rel = re.sub(r"(^|/)index$", "", f.relative_to(api_dir).with_suffix("").as_posix())
+                add(_next_path(f"api/{rel}".rstrip("/")), _js_params(f.read_text(encoding="utf-8", errors="ignore")))
+    for f in iter_files(root, include_build=False):
+        rel = f.relative_to(root).as_posix()
+        if any(rel.startswith(d + "/") for d in CLIENT_BUILD_DIRS) or f.suffix not in SOURCE_EXTS:
+            continue
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        for api_path, query in _CLIENT_QUERY_RE.findall(text):
+            names = {m for m in re.findall(r"(?:^|&)(\w+)=", query)}
+            add(re.sub(r"\$\{[^}]*\}", "{id}", api_path.rstrip("/")) or api_path, names)
+        if f.suffix not in {".js", ".ts", ".mjs", ".cjs", ".py"}:
+            continue
+        pattern = _FASTAPI_RE if f.suffix == ".py" else _EXPRESS_RE
+        matches = list(pattern.finditer(text))
+        for i, m in enumerate(matches):  # the handler is the text up to the next route definition
+            if m.group(1) not in ("get", "api_route", "route"):
+                continue
+            segment = text[m.end(): matches[i + 1].start() if i + 1 < len(matches) else len(text)]
+            route = _flask_path(re.sub(r":(\w+)", r"{\1}", m.group(2)))
+            add(route, _py_params(segment, route) if f.suffix == ".py" else _js_params(segment))
+    return {route: sorted(names) for route, names in found.items()}
 
 
 def _next_path(rel: str) -> str:
