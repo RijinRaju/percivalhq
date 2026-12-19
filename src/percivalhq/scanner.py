@@ -16,13 +16,25 @@ from percivalhq.checks.packages import scan_packages
 from percivalhq.checks.probes import Prober
 from percivalhq import licensing
 from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
-from percivalhq.project import discover_params, discover_routes, load_config, nested_apps
+from percivalhq.project import discover_params, discover_routes, load_config, nested_apps, routes_from_openapi
 from percivalhq.local import run_locally
-from percivalhq.sandbox import SandboxError, boot, docker_available
+from percivalhq.sandbox import SandboxError, boot, database_note, docker_available
 
 STATIC_CHECKS = {"secrets", "packages", "cves", "keyfiles", "code"}
 LIVE_CHECKS = {"idor", "exposure", "errors", "canary", "injection", "headers", "cors", "cookies", "jwt"}
 NETWORK_CHECKS = {"packages", "cves"}  # static checks that ask public registries (names and versions only)
+
+
+def _with_openapi(url: str, routes: list[str], params: dict[str, list[str]], log) -> tuple[list[str], dict]:
+    """Add the routes the running app declares in its OpenAPI schema (exact paths, with router prefixes)."""
+    api_routes, api_params = routes_from_openapi(url)
+    if not api_routes:
+        return routes, params
+    merged = dict(params)
+    for route, names in api_params.items():
+        merged[route] = sorted(set(merged.get(route, [])) | set(names))
+    log(f"read {len(api_routes)} routes from the app's OpenAPI schema")
+    return sorted(set(routes) | set(api_routes)), merged
 
 
 @dataclass
@@ -110,6 +122,7 @@ def run_scan(
         routes = discover_routes(root)
         params = discover_params(root)
         if target:
+            routes, params = _with_openapi(target, routes, params, log)
             log(f"probing {target} ({len(routes)} routes found)")
             host = urlsplit(target).hostname or ""
             local_target = host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
@@ -124,22 +137,39 @@ def run_scan(
                 mode = "failed"
                 notes.append("Docker is not running. Start Docker, or drop --mode sandbox to run without it.")
             else:
-                starter, mode_name = (boot, "sandbox") if use_docker else (run_locally, "local")
+                attempts = [(boot, "sandbox")] if use_docker else [(run_locally, "local")]
+                if use_docker and runner == "auto":
+                    attempts.append((run_locally, "local"))  # e.g. the container could not install dependencies
                 log("starting the sandbox" if use_docker else (
                     "starting the app on this machine" if runner == "local"
                     else "Docker is not running: starting the app on this machine instead"))
-                try:
-                    with starter(root, config, log=log) as app:
-                        log(f"probing {app.url} ({len(routes)} routes found)")
-                        findings += Prober(app.url, config, canaries=app.canaries,
-                                           callback_host=app.callback_host).run(routes, params)
+                errors: list[str] = []
+                for starter, mode_name in attempts:
+                    if errors:
+                        log("the sandbox failed: starting the app on this machine instead")
+                    try:
+                        with starter(root, config, log=log) as app:
+                            routes, params = _with_openapi(app.url, routes, params, log)
+                            log(f"probing {app.url} ({len(routes)} routes found)")
+                            findings += Prober(app.url, config, canaries=app.canaries,
+                                               callback_host=app.callback_host).run(routes, params)
+                            db_note = database_note(app.canaries)
+                    except SandboxError as exc:
+                        errors.append(f"{'Docker sandbox' if mode_name == 'sandbox' else 'On this machine'}: {exc}")
+                        continue
                     mode = mode_name
-                    if not use_docker:
-                        notes.append("Ran without Docker: the app ran on this machine with fake keys instead of in an "
-                                     "isolated container. Install Docker for full isolation.")
-                except SandboxError as exc:
+                    if db_note:
+                        notes.append(db_note)
+                    if mode_name == "local":
+                        notes.append(("The Docker sandbox failed, so " if errors else "Ran without Docker: ")
+                                     + "the app ran on this machine with fake keys instead of in an isolated "
+                                     "container." + (f" Sandbox error: {errors[0][16:][:600]}" if errors else
+                                                     " Install Docker for full isolation."))
+                    break
+                else:
                     mode = "failed"
-                    notes.append(f"Live checks did not run: {exc}")
+                    notes.append("Live checks did not run: " + ("\n".join(errors) if len(errors) > 1
+                                                                 else errors[0].split(": ", 1)[1]))
         if mode in ("sandbox", "local", "url") and not [u for u in config.users if u.owns]:
             notes.append("Add two test users to percival.toml (`uvx percivalhq init`) to run the cross-user IDOR check.")
 

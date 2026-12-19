@@ -129,8 +129,10 @@ def test_canary_env_keeps_plain_settings(tmp_path):
     env, canaries = build_canary_env(tmp_path)
     assert env["DEBUG"] == "true" and env["ACCESS_TOKEN_EXPIRE_MINUTES"] == "60" and env["WORKERS"] == "4"
     assert env["ALLOWED_ORIGINS"] == '["http://localhost:3000"]' and env["PORTS"] == "[1]"
-    # A secret-sounding name, a URL, a free-form string, credentials or a key inside a list are still replaced.
-    assert set(canaries) == {"API_KEY", "ENVIRONMENT", "REDIS_URL", "BROKERS", "EXTRA"}
+    # A database on localhost is kept so the app can start (a dev database, not a production secret).
+    assert env["REDIS_URL"] == "redis://localhost:6379/0"
+    # A secret-sounding name, a free-form string, a user:pass URL or a key inside a list are still replaced.
+    assert set(canaries) == {"API_KEY", "ENVIRONMENT", "BROKERS", "EXTRA"}
 
 
 def test_non_ascii_project_files_are_read_as_utf8(tmp_path):
