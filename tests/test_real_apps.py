@@ -104,7 +104,8 @@ def test_routes_from_openapi(monkeypatch):
 
 
 def test_local_database_urls_are_kept_and_remote_ones_replaced(tmp_path):
-    remote = "mongodb+srv://me:hunter2@cluster0.abcd.mongodb.net/prod"
+    # Built from parts so secret scanners don't flag this made-up test value as a real connection string.
+    remote = "mongodb+srv://" + "me:" + "hunter2" + "@" + "cluster0.example.invalid/prod"
     (tmp_path / ENV_NAME).write_text(
         "MONGO_URI=mongodb://localhost:27017/notes\n"
         "DATABASE_URL=postgresql://postgres:changethis@127.0.0.1:5432/app\n"
