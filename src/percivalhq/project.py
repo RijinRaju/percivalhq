@@ -164,6 +164,7 @@ _FASTAPI_RE = re.compile(r"@\w+\.(get|post|put|patch|delete|api_route|route)\(\s
 def discover_routes(root: Path) -> list[str]:
     """Best-effort list of GET-able API paths, with dynamic segments kept as {param}."""
     routes: set[str] = set()
+    prefixes = mount_prefixes(root)
     for base in ("app", "src/app"):
         app_dir = root / base
         if app_dir.is_dir():
@@ -192,8 +193,175 @@ def discover_routes(root: Path) -> list[str]:
             if method == "route" and "methods" in rest and "GET" not in rest:
                 continue
             if method in ("get", "api_route", "route"):
-                routes.add(_flask_path(re.sub(r":(\w+)", r"{\1}", path)))
+                for full in _prefixed(_flask_path(re.sub(r":(\w+)", r"{\1}", path)), prefixes.get(f.resolve())):
+                    routes.add(full)
     return sorted(r for r in routes if r)
+
+
+# --- router mount prefixes -------------------------------------------------
+# `app.use('/api/notes', notesRouter)` (Express) and `APIRouter(prefix="/users")` /
+# `include_router(users.router, prefix="/v1")` (FastAPI) put a prefix in front of every route in a file.
+# Without it the probes hit /{id} instead of /api/notes/{id} and find nothing.
+
+_JS_IMPORT_RES = [
+    re.compile(r"(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['\"](\.[^'\"]+)['\"]\s*\)"),
+    re.compile(r"import\s+(\w+)\s+from\s+['\"](\.[^'\"]+)['\"]"),
+]
+_JS_USE_RE = re.compile(r"\b\w+\.use\(\s*['\"`](/[^'\"`]*)['\"`]\s*,\s*(?:[\w.]+\s*,\s*)*(\w+)\s*\)")
+_JS_USE_REQUIRE_RE = re.compile(r"\b\w+\.use\(\s*['\"`](/[^'\"`]*)['\"`]\s*,\s*(?:[\w.]+\s*,\s*)*require\(\s*['\"](\.[^'\"]+)['\"]\s*\)")
+_PY_ROUTER_PREFIX_RE = re.compile(r"\b(\w+)\s*=\s*APIRouter\(([^)]*)\)")
+_PY_PREFIX_ARG_RE = re.compile(r"prefix\s*=\s*['\"](/[^'\"]*)['\"]")
+_PY_INCLUDE_RE = re.compile(r"\binclude_router\(\s*([\w.]+)([^)]*)\)")
+_PY_FROM_IMPORT_RE = re.compile(r"^\s*from\s+([\w.]*)\s+import\s+([^\n(]+|\([^)]*\))", re.M)
+
+
+def _join(prefix: str, path: str) -> str:
+    joined = prefix.rstrip("/") + "/" + path.lstrip("/")
+    return joined.rstrip("/") if len(joined) > 1 and not path.endswith("/") else (joined or "/")
+
+
+def _resolve_js(src: Path, spec: str) -> Path | None:
+    base = (src.parent / spec)
+    for cand in (base, *(base.with_name(base.name + ext) for ext in (".js", ".ts", ".mjs", ".cjs")),
+                 *(base / f"index{ext}" for ext in (".js", ".ts", ".mjs", ".cjs"))):
+        if cand.is_file():
+            return cand.resolve()
+    if base.suffix == ".js":  # TypeScript ESM imports './routes/notes.js' for notes.ts
+        ts = base.with_suffix(".ts")
+        if ts.is_file():
+            return ts.resolve()
+    return None
+
+
+def _resolve_py(root: Path, src: Path, module: str, name: str) -> Path | None:
+    if module.startswith("."):
+        level = len(module) - len(module.lstrip("."))
+        base = src.parent
+        for _ in range(level - 1):
+            base = base.parent
+        parts = [p for p in module.lstrip(".").split(".") if p]
+    else:
+        base, parts = root, module.split(".")
+    for start in ([base] if module.startswith(".") else [root, root / "src", root / "app"]):
+        pkg = start.joinpath(*parts) if parts else start
+        for cand in (pkg / f"{name}.py", pkg / name / "__init__.py", pkg.with_suffix(".py") if parts else None):
+            if cand is not None and cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def mount_prefixes(root: Path) -> dict[Path, set[str]]:
+    """Map each route file to the URL prefixes it is mounted under (empty when mounted at the root)."""
+    root = root.resolve()
+    edges: dict[Path, list[tuple[str, Path]]] = {}  # parent file -> [(prefix, child file)]
+    own: dict[Path, str] = {}  # FastAPI APIRouter(prefix=...) inside the file itself
+    for f in iter_files(root, include_build=False):
+        if f.suffix not in {".js", ".ts", ".mjs", ".cjs", ".py"}:
+            continue
+        rel = f.relative_to(root).as_posix()
+        if any(rel.startswith(d + "/") for d in CLIENT_BUILD_DIRS):
+            continue
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        src = f.resolve()
+        if f.suffix == ".py":
+            for _var, args in _PY_ROUTER_PREFIX_RE.findall(text):
+                m = _PY_PREFIX_ARG_RE.search(args)
+                if m:
+                    own[src] = m.group(1)
+            imports: dict[str, Path] = {}
+            for module, names in _PY_FROM_IMPORT_RE.findall(text):
+                for item in names.strip("()").split(","):
+                    original, _, alias = item.strip().partition(" as ")
+                    original, name = original.strip(), (alias or original).strip()
+                    if re.fullmatch(r"\w+", original) and re.fullmatch(r"\w+", name):
+                        target = _resolve_py(root, src, module, original)
+                        if target:
+                            imports[name] = target
+            for ref, rest in _PY_INCLUDE_RE.findall(text):
+                target = imports.get(ref.split(".")[0])
+                if target:
+                    m = _PY_PREFIX_ARG_RE.search(rest)
+                    edges.setdefault(src, []).append((m.group(1) if m else "", target))
+        else:
+            imports = {}
+            for rx in _JS_IMPORT_RES:
+                for name, spec in rx.findall(text):
+                    target = _resolve_js(src, spec)
+                    if target:
+                        imports[name] = target
+            for prefix, name in _JS_USE_RE.findall(text):
+                if name in imports:
+                    edges.setdefault(src, []).append((prefix, imports[name]))
+            for prefix, spec in _JS_USE_REQUIRE_RE.findall(text):
+                target = _resolve_js(src, spec)
+                if target:
+                    edges.setdefault(src, []).append((prefix, target))
+
+    children = {c for kids in edges.values() for _, c in kids}
+    result: dict[Path, set[str]] = {}
+
+    def walk(node: Path, prefix: str, depth: int) -> None:
+        full = _join(prefix, own[node]) if node in own else prefix
+        result.setdefault(node, set()).add(full)
+        if depth < 6:
+            for p, child in edges.get(node, []):
+                walk(child, _join(full, p) if p else full, depth + 1)
+
+    for top in [n for n in edges if n not in children]:
+        walk(top, "", 0)
+    for node, p in own.items():  # a router whose include could not be resolved still has its own prefix
+        result.setdefault(node, {p})
+    return {k: {p for p in v} for k, v in result.items() if v != {""}}
+
+
+def _prefixed(route: str, prefixes: set[str] | None) -> list[str]:
+    if not prefixes:
+        return [route]
+    return [_join(p, route) if p else route for p in sorted(prefixes)]
+
+
+def routes_from_openapi(base_url: str, timeout: float = 5.0) -> tuple[list[str], dict[str, list[str]]]:
+    """GET routes and their query parameters from the running app's OpenAPI schema (FastAPI, NestJS, swagger)."""
+    import httpx
+
+    for path in OPENAPI_PATHS:
+        try:
+            resp = httpx.get(base_url.rstrip("/") + path, timeout=timeout)
+        except httpx.HTTPError:
+            continue
+        if resp.status_code != 200 or "json" not in resp.headers.get("content-type", ""):
+            continue
+        try:
+            spec = resp.json()
+        except ValueError:
+            continue
+        if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+            continue
+        prefix = ""
+        servers = spec.get("servers") or []
+        if servers and isinstance(servers[0], dict):
+            url = str(servers[0].get("url", ""))
+            if url.startswith("/"):
+                prefix = url.rstrip("/")
+        routes: list[str] = []
+        params: dict[str, list[str]] = {}
+        for route, ops in spec["paths"].items():
+            if not isinstance(ops, dict) or "get" not in ops:
+                continue
+            full = prefix + route
+            routes.append(full)
+            names = [
+                p.get("name") for p in (ops["get"].get("parameters") or []) + (ops.get("parameters") or [])
+                if isinstance(p, dict) and p.get("in") == "query" and p.get("name")
+            ]
+            if names:
+                params[full] = sorted(set(names))
+        return sorted(set(routes)), params
+    return [], {}
+
+
+OPENAPI_PATHS = ["/openapi.json", "/api/openapi.json", "/api/v1/openapi.json", "/api/v2/openapi.json",
+                 "/docs/openapi.json", "/swagger.json", "/api-docs", "/v3/api-docs", "/api/docs-json"]
 
 
 def _flask_path(path: str) -> str:
@@ -255,6 +423,7 @@ def _py_params(text: str, path: str) -> set[str]:
 def discover_params(root: Path) -> dict[str, list[str]]:
     """Map each GET route to the query parameter names its handler reads (best effort)."""
     found: dict[str, set[str]] = {}
+    prefixes = mount_prefixes(root)
 
     def add(route: str, names: set[str]) -> None:
         if route and names:
@@ -291,7 +460,9 @@ def discover_params(root: Path) -> dict[str, list[str]]:
                 continue
             segment = text[m.end(): matches[i + 1].start() if i + 1 < len(matches) else len(text)]
             route = _flask_path(re.sub(r":(\w+)", r"{\1}", m.group(2)))
-            add(route, _py_params(segment, route) if f.suffix == ".py" else _js_params(segment))
+            names = _py_params(segment, route) if f.suffix == ".py" else _js_params(segment)
+            for full in _prefixed(route, prefixes.get(f.resolve())):
+                add(full, names)
     return {route: sorted(names) for route, names in found.items()}
 
 
@@ -323,6 +494,7 @@ class Config:
     url: str = ""
     image: str = ""
     boot_timeout: int = 240
+    keep_env: list[str] = field(default_factory=list)  # env vars passed to the app unchanged (a dev database URL)
     users: list[TestUser] = field(default_factory=list)
     extra_routes: list[str] = field(default_factory=list)
 
@@ -348,6 +520,7 @@ def load_config(root: Path) -> Config:
         url=app.get("url", ""),
         image=app.get("image", ""),
         boot_timeout=int(app.get("boot_timeout", 240)),
+        keep_env=[str(n) for n in app.get("keep_env", [])],
         users=users,
         extra_routes=list(data.get("routes", {}).get("extra", [])),
     )
@@ -364,6 +537,9 @@ CONFIG_TEMPLATE = """\
 # port = 3000
 # Point at an app you already run yourself instead of booting the sandbox:
 # url = "http://127.0.0.1:3000"
+# Env values are replaced with fake ones while the app runs, except database URLs on localhost.
+# To let the app use a dev or throwaway database elsewhere, list the variables here (never production):
+# keep_env = ["DATABASE_URL"]
 
 # Two test users unlock the cross-user (IDOR) check: Percival requests each
 # user's objects with the other user's session and reports any that leak.

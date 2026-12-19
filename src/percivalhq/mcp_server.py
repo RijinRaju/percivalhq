@@ -6,6 +6,7 @@ Percival never calls an LLM. The agent that is already editing the code does the
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 
@@ -74,4 +75,7 @@ async def retest(finding_id: str | None = None, path: str | None = None, url: st
 
 
 def serve() -> None:
+    # Hundreds of probe requests would otherwise each log a line into the agent's MCP log.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     server.run()

@@ -93,10 +93,43 @@ def is_plain_setting(name: str, value: str) -> bool:
     return False
 
 
-def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Return (env for the sandbox, canaries planted). Public non-secret values are kept as is."""
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
+DB_SCHEMES = re.compile(r"^(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|mssql|sqlserver|amqp|cockroachdb)"
+                        r"(?:\+\w+)?://", re.IGNORECASE)
+DB_NAME_RE = re.compile(r"DATABASE|(?:^|_)DB(?:_|$)|MONGO|POSTGRES|(?:^|_)PG(?:_|$)|MYSQL|REDIS|SQL", re.IGNORECASE)
+
+
+def _url_host(value: str) -> str:
+    try:
+        rest = value.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0]
+    except IndexError:
+        return ""
+    hostport = rest.rsplit("@", 1)[-1].split(",")[0]
+    if hostport.startswith("["):
+        return hostport[1:].split("]")[0]
+    return hostport.split(":")[0].lower()
+
+
+def is_local_database_url(value: str) -> bool:
+    """A connection string to a database on this machine (a dev database, not a production credential)."""
+    return bool(DB_SCHEMES.match(value)) and _url_host(value) in LOCAL_HOSTS
+
+
+def _for_container(value: str) -> str:
+    """Point localhost at the host machine, so the app in the sandbox reaches a database running on it."""
+    return re.sub(r"(@|://|,)(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?=[:/,?]|$)", r"\1host.docker.internal", value)
+
+
+def build_canary_env(root: Path, keep: tuple[str, ...] | list[str] = (), container: bool = False
+                     ) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (env for the app, canaries planted). Public non-secret values are kept as is.
+
+    Kept unchanged too: connection strings to a database on this machine (localhost), so an app that needs its dev
+    database can start, and any variable listed in [app] keep_env. In the container, localhost becomes the host."""
     env: dict[str, str] = {}
     canaries: dict[str, str] = {}
+    keep_set = set(keep)
+    fix = _for_container if container else (lambda v: v)
     for path in sorted(root.iterdir()):
         if not path.is_file() or not is_env_file(path) or path.name.endswith((".example", ".sample", ".template")):
             continue
@@ -105,11 +138,18 @@ def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
             if not m:
                 continue
             name, value = m.group(1), m.group(2).strip().strip("'\"")
+            if name in keep_set or is_local_database_url(value):
+                env[name] = fix(value)
+                canaries.pop(name, None)
+                continue
             prefix = next((p for p in PUBLIC_PREFIXES if name.startswith(p)), None)
             bare = name[len(prefix):] if prefix else name
             looks_secret = SECRET_NAME_RE.search(bare) and not PUBLIC_OK_RE.search(bare)
             if prefix and not looks_secret and not value.startswith(("sk_", "rk_", "sk-")):
                 env[name] = value  # already public in the browser bundle, keeps the client working
+                continue
+            if not looks_secret and value.lower() in LOCAL_HOSTS and not SECRET_HINT_RE.search(name.upper()):
+                env[name] = fix(value)  # DB_HOST=localhost
                 continue
             if not looks_secret and is_plain_setting(name, value):
                 env[name] = value  # a flag, number or list the app must be able to parse
@@ -120,6 +160,17 @@ def build_canary_env(root: Path) -> tuple[dict[str, str], dict[str, str]]:
             env[name] = fake
             canaries[name] = fake
     return env, canaries
+
+
+def database_note(canaries: dict[str, str]) -> str:
+    """A hint when the app's database settings were replaced with fake values (it probably can't reach its data)."""
+    names = sorted(n for n in canaries if DB_NAME_RE.search(n))
+    if not names:
+        return ""
+    shown = ", ".join(names[:4])
+    return (f"Your database settings ({shown}) were replaced with fake values, so the app could not reach its data "
+            "and data routes may have shown only errors. To test with data, point them at a local or throwaway "
+            f"database and list them in percival.toml: [app] keep_env = [\"{names[0]}\"]. Never use production.")
 
 
 def _free_port() -> int:
@@ -237,7 +288,7 @@ def boot(root: Path, config: Config, log=print):
             "or run the app yourself and pass --url."
         )
 
-    env, canaries = build_canary_env(root)
+    env, canaries = build_canary_env(root, config.keep_env, container=True)
     workdir = Path(tempfile.mkdtemp(prefix="percival-"))
     name = f"percival-{uuid.uuid4().hex[:10]}"
     host_port = _free_port()

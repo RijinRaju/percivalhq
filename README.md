@@ -45,8 +45,28 @@ Static results print within a few seconds. Then Percival starts your app and att
   and OPTIONS requests and the app is stopped afterwards.
 - **An app you already run, or a preview deploy:** `uvx percivalhq scan --url http://127.0.0.1:3000`
 
-Pick one yourself with `--mode sandbox` or `--mode local`. Probes run in parallel, and npm/PyPI answers
-are cached for a day.
+Pick one yourself with `--mode sandbox` or `--mode local`. If the sandbox can't install your dependencies
+(a proxy or a private registry), the default mode falls back to running the app on this machine. Probes run in
+parallel, and npm/PyPI answers are cached for a day.
+
+Python apps use the project's `.venv` (also one in a parent folder, as in uv and poetry workspaces), or
+`uv run` / `poetry run` when the project has a `uv.lock` / `poetry.lock`. Routes come from your code, including
+Express `app.use('/api/notes', router)` and FastAPI router prefixes, plus the app's OpenAPI schema when it
+serves one (`/openapi.json`, `/api/v1/openapi.json` …).
+
+### Apps that need a database
+
+Database URLs that point at your own machine (`mongodb://localhost…`, `postgresql://…@127.0.0.1…`) are kept,
+so the app can reach your dev database; in the sandbox `localhost` becomes the host machine. Any other database
+URL is replaced with a fake one, and the app may only answer errors. To test against a throwaway or dev
+database somewhere else, list its variables in `percival.toml` (never production):
+
+```toml
+[app]
+keep_env = ["MONGO_URI"]
+```
+
+Or start the app yourself and run `uvx percivalhq scan --url http://127.0.0.1:5000`.
 
 ## Try it on the demo app
 

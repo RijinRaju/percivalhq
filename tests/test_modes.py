@@ -175,3 +175,41 @@ def test_srv_connection_string_canary_has_no_port():
     fake = canary_value("MONGODB_URL", "mongodb+srv://" + "u:p@cluster0.example.net/app")
     assert fake.startswith("mongodb+srv://prcv_") and ":5432" not in fake and fake.count(".") >= 2
     assert ":5432/" in canary_value("DATABASE_URL", "postgres" + "://u:p@db.example.com/app")
+
+
+def test_auto_mode_falls_back_to_local_when_the_sandbox_fails(tmp_path, capsys, monkeypatch):
+    """Docker runs but the container cannot install dependencies (a proxy, a private registry): use local mode."""
+    from contextlib import contextmanager
+
+    from percivalhq.sandbox import SandboxError
+
+    @contextmanager
+    def broken_boot(*_args, **_kwargs):
+        raise SandboxError("Installing dependencies failed. Last log lines:\nnpm error network")
+        yield
+
+    monkeypatch.setattr("percivalhq.scanner.docker_available", lambda: True)
+    monkeypatch.setattr("percivalhq.scanner.boot", broken_boot)
+    root = _vuln_project(tmp_path, '[app]\nstart = "python server.py"\n')
+    main(["scan", str(root), "--offline", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["summary"]["live"] == "local", out["summary"]["notes"]
+    assert any("Docker sandbox failed" in n and "Installing dependencies" in n for n in out["summary"]["notes"])
+    assert "idor.cross-user" in {f["rule"] for f in out["findings"]}
+
+
+def test_retest_does_not_call_idor_fixed_when_test_logins_stop_working(tmp_path, capsys, monkeypatch):
+    """After a fix changes the JWT secret, old test tokens fail. That must not read as 'IDOR fixed'."""
+    monkeypatch.setattr("percivalhq.scanner.docker_available", lambda: False)
+    root = _vuln_project(tmp_path, '[app]\nstart = "python server.py"\n')
+    main(["scan", str(root), "--offline", "--json"])
+    capsys.readouterr()
+    toml = (root / "percival.toml").read_text()
+    (root / "percival.toml").write_text(toml.replace("session=alice", "session=expired").replace("session=bob", "session=gone"))
+    main(["retest", "--path", str(root), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    from percivalhq.findings import load_scan
+    idor_ids = {f.id for f in load_scan(root)["findings"] if f.check == "idor"}
+    assert idor_ids and idor_ids <= set(out["not_verified"])
+    assert not idor_ids & set(out["fixed"])
+    assert any("IDOR) check did not run" in n for n in out["notes"])

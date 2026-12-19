@@ -50,6 +50,16 @@ SQL_VAR_RE = re.compile(
     + "|".join(f"f{t}" for t in _both_quotes(r"QN*" + SQL_START + r"N*\{([^}]+)\}")) + "|"
     + "|".join(_both_quotes(r"QN*" + SQL_START + r"N*Q\s*\+\s*([\w.]+)")) + ")", re.I)
 
+# Request input passed through an escaping function right where it is written into HTML.
+ESCAPED_INPUT_RE = re.compile(
+    r"(?:escape\w*|\w*[Ee]scape\w*|sanitize\w*|\w*[Ss]anitize\w*|encode\w*|\w*[Ee]ncode\w*|purify|"
+    r"DOMPurify\.sanitize|he\.encode|validator\.escape|html\.escape|markupsafe\.escape)\(\s*(?:String\()?\s*"
+    r"req\.(?:query|params|body)")
+# A host allowlist check on the URL before it is fetched.
+HOST_CHECK_RE = re.compile(
+    r"\.(?:hostname|host|origin|netloc)\b[^\n]*(?:\.has\(|\.includes\(|===|!==|==|!=|\bnot in\b|\bin\b|startsWith|endswith)"
+    r"|(?:\.has|\.includes|\.indexOf)\(\s*[\w.]*\.(?:hostname|host|origin|netloc)\b"
+    r"|\bin\s+ALLOWED\w*|isAllowed\w*\(|allowlist|whitelist", re.I)
 PURIFY_RE = re.compile(r"DOMPurify|sanitize|purify|xss\(|escapeHtml|sanitizeHtml|bleach", re.I)
 
 
@@ -64,6 +74,7 @@ class Rule:
     unless: re.Pattern[str] | None = None  # file must not match this
     exts: tuple[str, ...] = ()
     tainted_only: bool = False  # report only if the matched line uses user input
+    line_unless: re.Pattern[str] | None = None  # the matched line must not match this (input escaped in place)
 
 
 SQL_FIX = ("Use parameterised queries: `db.query('SELECT * FROM t WHERE id = $1', [id])`, "
@@ -103,7 +114,8 @@ RULES = [
          re.compile(r"res\.(?:send|write|end)\([^;\n]*(?:\$\{[^}]*(?:req\.(?:query|params|body))|\+\s*req\.(?:query|params|body))"
                     r"|render_template_string\([^)\n]*(?:request\.|f['\"])|Markup\(\s*f['\"]|HTMLResponse\(\s*f['\"]"),
          "Escape the value before putting it into HTML, or return JSON and render it on the client as text. With "
-         "Flask use `render_template` with auto-escaping, never `render_template_string` with user input."),
+         "Flask use `render_template` with auto-escaping, never `render_template_string` with user input.",
+         line_unless=ESCAPED_INPUT_RE),
     Rule("code.xss-safe-filter", "medium", "Possible XSS: template output marked safe",
          re.compile(r"\|\s*safe\b|\{\{\{\s*\w+|autoescape\s+(?:false|off)|autoescape=False"),
          "Remove `|safe` / triple braces / disabled autoescape for anything that can contain user input.",
@@ -217,6 +229,8 @@ def scan_code(root: Path) -> list[Finding]:
                     continue
                 if rule.tainted_only and not _uses_input(line, tainted):
                     continue
+                if rule.line_unless and rule.line_unless.search(line) and not _unescaped_input(line):
+                    continue
                 findings.append(_finding(rule.rule, rule.severity, rule.title, rel, lineno, line, rule.fix))
                 break  # one per rule per file keeps the report readable
         findings += _ssrf(rel, lines, tainted)
@@ -287,6 +301,15 @@ SSRF_CALL_RE = re.compile(r"\b(?:fetch|axios(?:\.(?:get|post|request))?|got(?:\.
                           r"urlopen|urllib\.request\.urlopen|client\.get|session\.get)\(\s*([^,)\n]+)")
 
 
+def _unescaped_input(line: str) -> bool:
+    """True when the line also writes request input that is not inside an escaping call."""
+    stripped = ESCAPED_INPUT_RE.sub("SAFE(", line)
+    return bool(re.search(r"\$\{\s*req\.(?:query|params|body)|\+\s*req\.(?:query|params|body)", stripped))
+
+
+SSRF_LOOKBACK = 30  # lines before the fetch where a host allowlist check counts
+
+
 def _ssrf(rel: str, lines: list[str], tainted: set[str]) -> list[Finding]:
     for lineno, line in enumerate(lines, 1):
         m = SSRF_CALL_RE.search(line)
@@ -297,6 +320,8 @@ def _ssrf(rel: str, lines: list[str], tainted: set[str]) -> list[Finding]:
             continue  # a fixed URL or a path on the same site
         first = re.match(r"[`f]?['\"`]?(?:\$\{)?\{?([\w.\[\]'\"()]+)", arg)
         head = first.group(1) if first else arg
+        if any(HOST_CHECK_RE.search(prev) for prev in lines[max(0, lineno - 1 - SSRF_LOOKBACK): lineno - 1]):
+            continue  # the URL's host is checked against an allowlist first
         if _uses_input(head, tainted) and not re.match(r"[`f]?['\"`]https?://[\w.-]+/", arg):
             return [_finding("code.ssrf", "high", "SSRF: the server fetches a URL taken from the request", rel, lineno,
                              line, "Validate the URL against an allowlist of hosts, require https, and block private, "
