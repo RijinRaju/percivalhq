@@ -2,6 +2,11 @@
 
 Find and fix security holes in your AI-built app before you deploy.
 
+Percival is a free, local security scanner for apps built with Claude Code, Cursor, Windsurf, Lovable,
+Bolt and v0. It catches leaked API keys (including Supabase `service_role`), users reading each other's
+data (IDOR), unprotected API routes, injection, AI-invented packages and vulnerable dependencies, and it
+works as an MCP server so your coding agent can fix what it finds. Website and guides: [percivalhq.dev](https://percivalhq.dev).
+
 ```bash
 uvx percivalhq scan
 ```
@@ -77,7 +82,7 @@ cd examples/vulnerable-shop && npm install && node make-percival-toml.js
 uvx percivalhq scan . --mode local
 ```
 
-## Fix it with your coding agent
+## Fix it with your coding agent (MCP server)
 
 Add the MCP server, for example in Claude Code:
 
@@ -154,3 +159,12 @@ Results are saved in `.percival/last-scan.json` (git-ignored automatically).
   cookie-free analytics our website uses, so we can tell real users from PyPI download bots. Turn them off with
   `percivalhq telemetry off`, `DO_NOT_TRACK=1` or `PERCIVAL_TELEMETRY=0`.
 - Your email, only if you run `percivalhq signup` or type it at the one-time prompt.
+
+## Guides
+
+- [Vibe coding security checklist](https://percivalhq.dev/vibe-coding-security-checklist/)
+- [Supabase service role key exposed: how to check and fix it](https://percivalhq.dev/supabase-service-role-key-exposed/)
+- [Is my Lovable app secure?](https://percivalhq.dev/lovable-app-security/)
+- [Security MCP server for Claude Code, Cursor and Windsurf](https://percivalhq.dev/security-mcp-server/)
+- [How to check if users can see other users' data (IDOR)](https://percivalhq.dev/idor-check/)
+- [AI-hallucinated packages and slopsquatting](https://percivalhq.dev/ai-hallucinated-packages/)
