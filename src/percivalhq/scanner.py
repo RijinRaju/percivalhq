@@ -15,7 +15,6 @@ from percivalhq.checks.keyfiles import scan_key_files
 from percivalhq.checks.leaked_keys import scan_leaked_keys
 from percivalhq.checks.packages import scan_packages
 from percivalhq.checks.probes import Prober
-from percivalhq import licensing
 from percivalhq.findings import Finding, load_scan, save_scan, sort_findings
 from percivalhq.project import discover_params, discover_routes, load_config, nested_apps, routes_from_openapi
 from percivalhq.local import run_locally
@@ -62,7 +61,7 @@ def _with_openapi(url: str, routes: list[str], params: dict[str, list[str]], log
 class ScanResult:
     findings: list[Finding]
     notes: list[str] = field(default_factory=list)
-    live: str = "skipped"  # skipped | sandbox | local | url | failed | limit
+    live: str = "skipped"  # skipped | sandbox | local | url | failed
     unverified: set[str] = field(default_factory=set)  # live checks that could not run (e.g. test logins failed)
 
     def summary(self) -> dict:
@@ -80,7 +79,6 @@ def run_scan(
     checks: set[str] | None = None,
     log=lambda *_: None,
     save: bool = True,
-    metered: bool = True,
     runner: str = "auto",
     on_static=None,
 ) -> ScanResult:
@@ -130,16 +128,6 @@ def run_scan(
         on_static(sort_findings([f for f in findings if f.check in wanted]))
 
     mode = "skipped"
-    quota_note = ""
-    if live and wanted & LIVE_CHECKS and metered:
-        allowed, _plan, message = licensing.check_attack_scan_allowed(root)
-        if message and not allowed:
-            notes.append(message)
-        elif message:
-            quota_note = message  # shown only if the attack scan really runs and is counted
-        if not allowed:
-            live = False
-            mode = "limit"
     if live and wanted & LIVE_CHECKS:
         target = url or config.url
         routes = discover_routes(root)
@@ -206,11 +194,6 @@ def run_scan(
         if mode in ("sandbox", "local", "url") and not [u for u in config.users if u.owns]:
             notes.append("Add two test users to percival.toml (`uvx percivalhq init`) to run the cross-user IDOR check.")
 
-    if metered and mode in ("sandbox", "local", "url"):
-        licensing.record_attack_scan()
-        if quota_note:
-            notes.append(quota_note)
-
     findings = [f for f in findings if f.check in wanted]
     findings = sort_findings(list({f.id: f for f in findings}.values()))
     if save:
@@ -239,7 +222,6 @@ def run_retest(path: Path, finding_id: str | None = None, url: str | None = None
         checks=checks or None,
         log=log,
         save=False,
-        metered=False,  # retests are free on every plan
     )
     kept = [f for f in previous["findings"] if f.check not in checks]
     if needs_live and result.live in ("skipped", "failed"):

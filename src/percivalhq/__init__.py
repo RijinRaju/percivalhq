@@ -1,3 +1,3 @@
 """Percival: find and fix security holes in AI-built apps before you deploy."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
