@@ -12,7 +12,9 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from percivalhq import telemetry
 from percivalhq.findings import load_scan
+from percivalhq.project import detect_stack
 from percivalhq.scanner import run_retest, run_scan
 
 INSTRUCTIONS = """\
@@ -46,7 +48,9 @@ async def scan(path: str | None = None, url: str | None = None, static_only: boo
     """
     if mode not in ("auto", "sandbox", "local"):
         return {"error": "mode must be auto, sandbox or local"}
-    result = await asyncio.to_thread(run_scan, _root(path), url, not static_only, runner=mode)
+    root = _root(path)
+    result = await asyncio.to_thread(run_scan, root, url, not static_only, runner=mode)
+    telemetry.track("scan", telemetry.scan_data(result, detect_stack(root)), via="mcp")
     return {"summary": result.summary(), "findings": [f.to_dict() for f in result.findings]}
 
 
@@ -69,13 +73,17 @@ async def retest(finding_id: str | None = None, path: str | None = None, url: st
         url: an already running local app to probe instead of booting the sandbox.
     """
     try:
-        return await asyncio.to_thread(run_retest, _root(path), finding_id, url)
+        report = await asyncio.to_thread(run_retest, _root(path), finding_id, url)
     except (RuntimeError, KeyError) as exc:
         return {"error": str(exc)}
+    telemetry.track("retest", {"fixed": len(report["fixed"]), "still_open": len(report["still_open"]),
+                               "new": len(report["new"])}, via="mcp")
+    return report
 
 
 def serve() -> None:
     # Hundreds of probe requests would otherwise each log a line into the agent's MCP log.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    telemetry.notice_once()  # stderr only: stdout carries the MCP protocol
     server.run()

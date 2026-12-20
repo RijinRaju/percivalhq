@@ -1,4 +1,4 @@
-"""Command line: `uvx percivalhq scan`, `retest`, `init`, `mcp`."""
+"""Command line: `uvx percivalhq scan`, `retest`, `init`, `signup`, `telemetry`, `mcp`."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(json.dumps({"summary": result.summary(), "findings": [f.to_dict() for f in result.findings]}, indent=2))
     else:
         live_findings = [f for f in result.findings if f.id not in shown]
-        if result.live not in ("skipped", "limit") or not shown:
+        if result.live != "skipped" or not shown:
             print()
             if shown:
                 print(_c(BOLD, f"Attack scan: {len(live_findings)} findings"))
@@ -79,6 +79,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if result.findings:
             print(_c(DIM, "Fix them with your coding agent: add the MCP server (`uvx percivalhq mcp`) and ask it to "
                           "fix the Percival findings, or paste this report. Then run `uvx percivalhq retest`."))
+    from percivalhq import telemetry
+    from percivalhq.project import detect_stack
+
+    _after_command("scan", args, telemetry.scan_data(result, detect_stack(Path(args.path).resolve())))
     threshold = severity_rank(args.fail_on)
     return 1 if any(severity_rank(f.severity) >= threshold for f in result.findings) else 0
 
@@ -106,6 +110,8 @@ def cmd_retest(args: argparse.Namespace) -> int:
             print(_c(DIM, f"UNCHECKED {fid} (live checks could not run)"))
         for note in report["notes"]:
             print(_c(DIM, f"note: {note}"))
+    _after_command("retest", args, {"fixed": len(report["fixed"]), "still_open": len(report["still_open"]),
+                                    "new": len(report["new"])})
     return 1 if report["still_open"] or report["new"] else 0
 
 
@@ -121,46 +127,65 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_activate(args: argparse.Namespace) -> int:
-    from percivalhq import licensing
+def cmd_telemetry(args: argparse.Namespace) -> int:
+    from percivalhq import telemetry
 
+    if args.action in ("on", "off"):
+        telemetry.set_enabled(args.action == "on")
+    state = "on" if telemetry.enabled() else "off"
+    print(f"Anonymous usage counts are {state}.")
+    if state == "on":
+        print("Sent after each scan or retest: a random install id, the command, Percival/Python/OS versions, "
+              "whether it ran in CI, the stack kind and the number of findings per severity. Never code, paths, "
+              "URLs or secrets. Turn off with `percivalhq telemetry off` or DO_NOT_TRACK=1.")
+    if os.environ.get("DO_NOT_TRACK") or os.environ.get("PERCIVAL_TELEMETRY"):
+        print("(DO_NOT_TRACK / PERCIVAL_TELEMETRY in your environment take priority.)")
+    return 0
+
+
+def cmd_signup(args: argparse.Namespace) -> int:
+    from percivalhq import telemetry
+
+    email = args.email
+    if not email:
+        if not sys.stdin.isatty():
+            print("error: give your email: percivalhq signup you@example.com", file=sys.stderr)
+            return 2
+        email = input("Email for Percival updates and early access: ").strip()
     try:
-        payload = licensing.activate(args.key, Path(args.path).resolve())
-    except licensing.LicenseError as exc:
+        telemetry.signup(email)
+    except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if payload["expires_at"]:
-        print(f"Activated {_plan_label(payload['plan'])} for this project, valid until {_date(payload['expires_at'])}.")
-    else:
-        print(f"Activated {_plan_label(payload['plan'])}. It stays active while your subscription does.")
+    print("Thanks! You're on the list. We'll only email about Percival (new checks, early access), and you can "
+          "reply to any email to be removed.")
     return 0
 
 
-def cmd_plan(args: argparse.Namespace) -> int:
-    from percivalhq import licensing
+def _after_command(event: str, args: argparse.Namespace, data: dict) -> None:
+    """Anonymous usage count, then (once, interactive terminals only) offer the email signup."""
+    from percivalhq import telemetry
 
-    plan = licensing.current_plan(Path(args.path).resolve())
-    print(f"Plan: {_plan_label(plan.name)}")
-    if plan.unlimited:
-        until = f" until {_date(plan.expires_at)}" if plan.expires_at else ""
-        print(f"Unlimited attack scans{until}.")
-    else:
-        left = max(0, licensing.FREE_ATTACK_SCANS_PER_MONTH - licensing.attack_scans_used())
-        print(f"Attack scans left this month: {left} of {licensing.FREE_ATTACK_SCANS_PER_MONTH}. "
-              f"Static checks and retests are unlimited.")
-    if plan.note:
-        print(plan.note)
-    return 0
-
-
-def _plan_label(name: str) -> str:
-    return {"free": "Free", "launch": "Launch Pass", "pro": "Pro"}.get(name, name)
-
-
-def _date(ts) -> str:
-    from datetime import datetime
-
-    return datetime.fromtimestamp(float(ts)).strftime("%d %b %Y")
+    if not args.json:
+        telemetry.notice_once()
+    telemetry.track(event, data)
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and not args.json
+    if telemetry.should_ask_signup(interactive):
+        telemetry.mark_signup_asked()
+        try:
+            print()
+            email = input("Percival is free. Want an email when new checks or team features land? "
+                          "Your email (Enter to skip): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            email = ""
+            print()
+        if email:
+            try:
+                telemetry.signup(email)
+                print("Thanks, you're on the list. `percivalhq signup` changes it later.")
+            except ValueError as exc:
+                print(f"Skipped: {exc} Run `percivalhq signup you@example.com` to try again.")
+    telemetry.flush()
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
@@ -201,14 +226,13 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("path", nargs="?", default=".")
     init.set_defaults(func=cmd_init)
 
-    act = sub.add_parser("activate", help="activate a Launch Pass or Pro licence key from your Polar receipt")
-    act.add_argument("key")
-    act.add_argument("--path", default=".", help="project to lock a Launch Pass to (default: current folder)")
-    act.set_defaults(func=cmd_activate)
+    signup = sub.add_parser("signup", help="optional: leave your email for updates and early access")
+    signup.add_argument("email", nargs="?")
+    signup.set_defaults(func=cmd_signup)
 
-    plan = sub.add_parser("plan", help="show your plan and attack scans left")
-    plan.add_argument("--path", default=".")
-    plan.set_defaults(func=cmd_plan)
+    tel = sub.add_parser("telemetry", help="show, or turn on/off, the anonymous usage counts")
+    tel.add_argument("action", nargs="?", choices=["on", "off", "status"], default="status")
+    tel.set_defaults(func=cmd_telemetry)
 
     mcp = sub.add_parser("mcp", help="run the MCP server over stdio for Claude Code, Cursor and others")
     mcp.set_defaults(func=cmd_mcp)

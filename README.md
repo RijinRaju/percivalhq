@@ -123,19 +123,12 @@ can gate a deploy script or CI job:
 uvx percivalhq scan --static-only --fail-on high
 ```
 
-## Plans
+## Free
 
-| Plan | Price | What you get |
-| --- | --- | --- |
-| Free | $0 | Unlimited static checks and retests, 3 attack scans a month. No account, no key. |
-| Launch Pass | $9 once | Unlimited attack scans on one project for 14 days. |
-| Pro | $12/mo or $99/yr | Unlimited attack scans on every project. |
+Percival is free: every check, unlimited scans and retests, no account and no key.
 
-An attack scan is a `scan` that boots the sandbox or probes `--url`. Activate a paid plan with
-`uvx percivalhq activate <licence key>` and check where you stand with `uvx percivalhq plan`.
-Payments and licence keys are handled by [Polar](https://polar.sh). A Launch Pass is tied to a hash of
-your project's first commit, so your path and code are never sent. Percival re-checks the key at most once
-a day and keeps working offline for up to 7 days.
+If you want to hear about new checks and the team features we're building (PR checks in CI, scan history),
+leave your email once with `uvx percivalhq signup you@example.com`. It's optional, and the CLI asks only once.
 
 ## Commands
 
@@ -143,8 +136,8 @@ a day and keeps working offline for up to 7 days.
 percivalhq scan [PATH] [--url URL] [--mode auto|sandbox|local] [--static-only] [--offline] [--json] [--fail-on LEVEL]
 percivalhq retest [FINDING_ID] [--path PATH] [--url URL] [--json]
 percivalhq init [PATH]
-percivalhq activate KEY [--path PATH]
-percivalhq plan [--path PATH]
+percivalhq signup [EMAIL]
+percivalhq telemetry [on|off|status]
 percivalhq mcp
 ```
 
@@ -152,6 +145,12 @@ Results are saved in `.percival/last-scan.json` (git-ignored automatically).
 
 ## What it sends over the network
 
-Only the names and installed versions of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and
-`pypi.org`. Use `--offline` to skip that. Paid plans also check the licence key with `api.polar.sh`, sending only the
-key and a project hash. There is no telemetry.
+- The names and installed versions of your dependencies, to `registry.npmjs.org`, `api.npmjs.org` and
+  `pypi.org`. Use `--offline` to skip that.
+- Anonymous usage counts, after each `scan` or `retest`: a random install id made on your machine, the
+  command, Percival / Python / OS versions, whether it ran in CI or through MCP, the stack kind (node or
+  python) and framework name, how the app ran (sandbox, local, url) and the number of findings per severity.
+  Never code, file names, paths, URLs, finding details or secrets. They go to [Umami](https://umami.is), the
+  cookie-free analytics our website uses, so we can tell real users from PyPI download bots. Turn them off with
+  `percivalhq telemetry off`, `DO_NOT_TRACK=1` or `PERCIVAL_TELEMETRY=0`.
+- Your email, only if you run `percivalhq signup` or type it at the one-time prompt.
