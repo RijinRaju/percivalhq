@@ -248,6 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except Exception as exc:  # unexpected crash: ask before sending a report
+        from percivalhq import crash
+        return crash.handle(exc)
 
 
 if __name__ == "__main__":
