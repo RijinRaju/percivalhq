@@ -19,7 +19,7 @@ import httpx
 from percivalhq import __version__
 
 # Issue-reporter worker (percival-scan/worker). Empty = only point people to the website form.
-ENDPOINT = ""
+ENDPOINT = "https://percival-issues.percivalhq.workers.dev/report"
 REPORT_PAGE = "https://percivalhq.dev/#report"
 MAX_TRACE = 4000
 
