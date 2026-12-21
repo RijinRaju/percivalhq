@@ -1,5 +1,7 @@
 # Percival
 
+<!-- mcp-name: io.github.RijinRaju/percivalhq -->
+
 Find and fix security holes in your AI-built app before you deploy.
 
 Percival is a free, local security scanner for apps built with Claude Code, Cursor, Windsurf, Lovable,
