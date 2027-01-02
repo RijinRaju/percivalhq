@@ -13,6 +13,8 @@ works as an MCP server so your coding agent can fix what it finds. Website and g
 uvx percivalhq scan
 ```
 
+`uvx percival scan` works too: the [`percival`](https://pypi.org/project/percival/) package installs this one.
+
 Percival runs on your machine. Your code and your keys never leave it, and it never calls an AI model.
 When it finds a problem, it gives you proof and a fix, and your own coding agent (Claude Code, Cursor,
 Windsurf and others) makes the change over MCP.

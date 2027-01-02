@@ -1,6 +1,7 @@
 # Publishes to PyPI when a tag like v0.1.0 is pushed. Uses PyPI trusted publishing, so no API token is
-# stored anywhere. One-time setup on pypi.org: add a pending publisher for project "percivalhq",
-# this repository, workflow "release.yml", environment "pypi".
+# stored anywhere. One-time setup on pypi.org: add a publisher to both projects, "percivalhq" and
+# "percival" (the thin alias in packages/percival), with this repository, workflow "release.yml",
+# environment "pypi".
 name: Release
 on:
   push:
@@ -13,10 +14,15 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv venv && uv pip install -e ".[dev]" && .venv/bin/pytest -q
       - run: uv build
+      - run: uv build packages/percival --out-dir dist-alias
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-alias
+          path: dist-alias/
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -27,6 +33,20 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+  # A separate job, after percivalhq is up: the alias needs that version to install, and a problem here
+  # can't hold back the main package.
+  publish-alias:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-alias
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
   # Lists the new version in the official MCP Registry (registry.modelcontextprotocol.io), which Glama,

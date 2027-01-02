@@ -4,13 +4,13 @@
   "title": "Percival",
   "description": "Local security scanner for AI-built apps: leaked keys, IDOR, injection, fake packages.",
   "websiteUrl": "https://percivalhq.dev",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "percivalhq",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

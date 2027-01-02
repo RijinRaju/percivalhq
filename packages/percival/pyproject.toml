@@ -1,0 +1,40 @@
+# The PyPI name people guess first. Installs percivalhq and adds a `percival` command.
+# Released together with percivalhq, always at the same version (tests/test_alias.py checks this).
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "percival"
+version = "0.3.2"
+description = "Percival security scanner: find and fix security holes in AI-built apps before you deploy. Same tool as percivalhq."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Rijin Raju" }]
+keywords = ["security", "security-scanner", "dast", "sast", "secrets", "idor", "mcp", "mcp-server", "vibe-coding", "ai-generated-code", "claude-code", "cursor", "lovable", "supabase", "percivalhq"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Topic :: Software Development :: Testing",
+  "Topic :: Software Development :: Quality Assurance",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = ["percivalhq==0.3.2"]
+
+[project.urls]
+Homepage = "https://percivalhq.dev"
+Documentation = "https://percivalhq.dev/guides/"
+"Main package (percivalhq)" = "https://pypi.org/project/percivalhq/"
+FAQ = "https://percivalhq.dev/faq/"
+
+[project.scripts]
+percival = "percivalhq.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/percival"]
